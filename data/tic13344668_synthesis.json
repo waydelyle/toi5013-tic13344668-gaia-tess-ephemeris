@@ -1,0 +1,266 @@
+{
+  "target": {
+    "name": "TIC 13344668 b",
+    "tic_id": 13344668,
+    "gaia_dr4_source_id": "2954369296952014976",
+    "gaia_candidate_id": "Gaia-BDASOI-00953",
+    "twomass_id": "2MASS J05145274-2943478",
+    "ra_deg": 78.71979708720735,
+    "dec_deg": -29.729624221522396,
+    "classification": "Eccentric (e ~ 0.73-0.76) BD-VLMS transition companion at the [Fe/H] = -0.20 hydrogen-burning boundary"
+  },
+  "primary_contribution": {
+    "headline": "Unreported TESS Sector 98 second transit, unique N = 18 orbital period P = 141.45682 +/- 0.00017 d, and immediate geocentric transit prediction 2027-01-10 03:14:51 UTC +/- 4.54 min",
+    "mass_status": "Consistent, independent dynamical mass check (76.5-78.3 M_Jup); not claimed as a headline discovery given prior 75.70 +5.40/-5.00 M_Jup mass cited to Subjak et al. in Hewitt & Carmichael (arXiv:2612.27380) and earlier DR4 orbit matches in derek/transit-trials PR #832 and Skydex PR #3515."
+  },
+  "data_scope": {
+    "max_tess_sector_photometry": 98,
+    "used_tess_sectors": [
+      5,
+      32,
+      98
+    ],
+    "gaia_dr4_epoch_astrometry_fov_transits": 102,
+    "gaia_dr4_epoch_rvs_valid": 51
+  },
+  "s98_transit_recovery": {
+    "qlp_failure_cause": "129/129 in-transit QLP cadences flagged with high-background bitmask 0x60000000 (15.1-15.5x quiet sky) while raw FFI QUALITY == 0 on 129/129 cadences",
+    "tc_s5_bjd_tdb": {
+      "value": 2458445.045605,
+      "err": 0.001338
+    },
+    "tc_s98_bjd_tdb": {
+      "value": 2460991.268434,
+      "err": 0.002694
+    },
+    "joint_depth_pct": {
+      "value": 2.372,
+      "err": 0.1,
+      "sky_pca_value": 2.406
+    },
+    "joint_t14_h": {
+      "value": 3.385,
+      "err": 0.1,
+      "sky_pca_value": 3.266
+    },
+    "rp_over_rstar": {
+      "value": 0.1452,
+      "err": 0.0029
+    },
+    "s5_vs_s98_consistency_sigma": {
+      "depth": 0.32,
+      "t14": 0.0
+    },
+    "s98_vs_null": {
+      "delta_bic": 235.56,
+      "delta_ln_z_is": 114.73
+    },
+    "diff_image_localization": {
+      "peak_pixel_xy": [
+        13,
+        13
+      ],
+      "peak_snr": 12.37,
+      "offset_from_gaia_wcs_px": 0.061,
+      "offset_arcsec": 1.29
+    },
+    "moving_block_bootstrap": {
+      "n_draws_per_block_length": 40000,
+      "block_lengths_min": [
+        93,
+        187,
+        373
+      ],
+      "exceedances": 0,
+      "one_sided_95pct_upper_bound_p": 7.49e-05,
+      "z_rms_sigma": 9.42,
+      "z_mad_sigma": 10.98,
+      "comparison_stars_flat": "10/10 (max positive SNR at Tc = +0.91)"
+    }
+  },
+  "unique_n18_ephemeris": {
+    "n_cycles": 18,
+    "period_d": 141.456824,
+    "period_err_d": 0.000167,
+    "period_model1_mcmc_d": 141.456798,
+    "period_model1_mcmc_err_d": 0.000159,
+    "precision_collapse_vs_gaia_dr4": 1261,
+    "precision_collapse_vs_subjak_v1": 4252,
+    "gaia_dr4_period_d": [
+      141.67074,
+      0.200145
+    ],
+    "subjak_v1_period_d": [
+      141.77,
+      0.63,
+      0.72
+    ],
+    "alias_n17_rejection": {
+      "period_d": 149.777788,
+      "s32_predicted_bjd": 2459193.9355,
+      "s32_observed_dip_pct": -0.111,
+      "s32_observed_err_pct": 0.065,
+      "s32_rejection_sigma": 38.8,
+      "gaia_dr4_tension_sigma": 40.5,
+      "subjak_v1_tension_sigma": 11.1
+    },
+    "alias_n19_rejection": {
+      "period_d": 134.011705,
+      "gaia_dr4_tension_sigma": -38.3,
+      "subjak_v1_tension_sigma": -12.3
+    }
+  },
+  "consistent_dynamical_mass_check": {
+    "astrometry_orbit_vs_5param_dBIC": 192.55,
+    "astrometry_orbit_vs_5param_dlnZ_is": 84.28,
+    "gaia_plus_dual_transits_M1_0p70_msun": {
+      "m2_mjup": 78.28,
+      "err_plus": 5.26,
+      "err_minus": 5.53,
+      "e": 0.75,
+      "a0_mas": 0.2385
+    },
+    "independent_clean_M1_0p70_msun": {
+      "m2_mjup": 76.5,
+      "err_plus": 5.24,
+      "err_minus": 4.95,
+      "e": 0.73,
+      "a0_mas": 0.2336
+    },
+    "gaia_M1_0p676_msun": {
+      "m2_mjup": 76.93,
+      "err_plus": 5.44,
+      "err_minus": 5.37
+    },
+    "hewitt_carmichael_2026_cited_subjak": {
+      "m2_mjup": 75.7,
+      "err_plus": 5.4,
+      "err_minus": 5.0,
+      "source": "arXiv:2612.27380"
+    },
+    "r2_rjup": {
+      "value": 0.978,
+      "err": 0.044
+    },
+    "rho2_g_cm3": {
+      "value": 103.5,
+      "err_plus": 16.8,
+      "err_minus": 14.3
+    },
+    "hbmm_classification": "Straddles model-dependent [Fe/H] = -0.20 HBMM (~77-79 M_Jup); retained as BD-VLMS transition companion."
+  },
+  "corrected_geocentric_ephemeris_2027_2028": [
+    {
+      "epoch_k_from_S5": 21,
+      "bjd_tdb_mid": 2461415.638905,
+      "sigma_days": 0.003151,
+      "sigma_minutes": 4.54,
+      "ltt_bary_to_geo_s": 241.61,
+      "tdb_minus_utc_s": 69.184,
+      "geocentric_utc_mid": "2027-01-10 03:14:51 UTC",
+      "geocentric_utc_ingress_T1": "2027-01-10 01:33:17 UTC",
+      "geocentric_utc_egress_T4": "2027-01-10 04:56:24 UTC",
+      "utc_date": "2027-01-10",
+      "gaia_dr4_propagated_1sigma_days": 4.203,
+      "subjak_v1_propagated_1sigma_days": 14.175,
+      "is_immediate_2027_jan_test": "True"
+    },
+    {
+      "epoch_k_from_S5": 22,
+      "bjd_tdb_mid": 2461557.095729,
+      "sigma_days": 0.003306,
+      "sigma_minutes": 4.76,
+      "ltt_bary_to_geo_s": -308.19,
+      "tdb_minus_utc_s": 69.185,
+      "geocentric_utc_mid": "2027-05-31 14:21:50 UTC",
+      "geocentric_utc_ingress_T1": "2027-05-31 12:40:17 UTC",
+      "geocentric_utc_egress_T4": "2027-05-31 16:03:23 UTC",
+      "utc_date": "2027-05-31",
+      "gaia_dr4_propagated_1sigma_days": 4.403,
+      "subjak_v1_propagated_1sigma_days": 14.85,
+      "is_immediate_2027_jan_test": "False"
+    },
+    {
+      "epoch_k_from_S5": 23,
+      "bjd_tdb_mid": 2461698.552553,
+      "sigma_days": 0.003462,
+      "sigma_minutes": 4.99,
+      "ltt_bary_to_geo_s": 202.24,
+      "tdb_minus_utc_s": 69.182,
+      "geocentric_utc_mid": "2027-10-20 01:11:09 UTC",
+      "geocentric_utc_ingress_T1": "2027-10-19 23:29:36 UTC",
+      "geocentric_utc_egress_T4": "2027-10-20 02:52:42 UTC",
+      "utc_date": "2027-10-20",
+      "gaia_dr4_propagated_1sigma_days": 4.603,
+      "subjak_v1_propagated_1sigma_days": 15.525,
+      "is_immediate_2027_jan_test": "False"
+    },
+    {
+      "epoch_k_from_S5": 24,
+      "bjd_tdb_mid": 2461840.009377,
+      "sigma_days": 0.003619,
+      "sigma_minutes": 5.21,
+      "ltt_bary_to_geo_s": -28.5,
+      "tdb_minus_utc_s": 69.186,
+      "geocentric_utc_mid": "2028-03-09 12:12:49 UTC",
+      "geocentric_utc_ingress_T1": "2028-03-09 10:31:16 UTC",
+      "geocentric_utc_egress_T4": "2028-03-09 13:54:23 UTC",
+      "utc_date": "2028-03-09",
+      "gaia_dr4_propagated_1sigma_days": 4.803,
+      "subjak_v1_propagated_1sigma_days": 16.2,
+      "is_immediate_2027_jan_test": "False"
+    },
+    {
+      "epoch_k_from_S5": 25,
+      "bjd_tdb_mid": 2461981.4662,
+      "sigma_days": 0.003777,
+      "sigma_minutes": 5.44,
+      "ltt_bary_to_geo_s": -189.46,
+      "tdb_minus_utc_s": 69.183,
+      "geocentric_utc_mid": "2028-07-28 23:13:20 UTC",
+      "geocentric_utc_ingress_T1": "2028-07-28 21:31:47 UTC",
+      "geocentric_utc_egress_T4": "2028-07-29 00:54:53 UTC",
+      "utc_date": "2028-07-28",
+      "gaia_dr4_propagated_1sigma_days": 5.004,
+      "subjak_v1_propagated_1sigma_days": 16.875,
+      "is_immediate_2027_jan_test": "False"
+    },
+    {
+      "epoch_k_from_S5": 26,
+      "bjd_tdb_mid": 2462122.923024,
+      "sigma_days": 0.003936,
+      "sigma_minutes": 5.67,
+      "ltt_bary_to_geo_s": 292.06,
+      "tdb_minus_utc_s": 69.184,
+      "geocentric_utc_mid": "2028-12-17 10:03:08 UTC",
+      "geocentric_utc_ingress_T1": "2028-12-17 08:21:35 UTC",
+      "geocentric_utc_egress_T4": "2028-12-17 11:44:41 UTC",
+      "utc_date": "2028-12-17",
+      "gaia_dr4_propagated_1sigma_days": 5.204,
+      "subjak_v1_propagated_1sigma_days": 17.55,
+      "is_immediate_2027_jan_test": "False"
+    }
+  ],
+  "prior_art_disclosures": [
+    {
+      "source": "Subjak et al. (2026, A&A 709, A130, DOI 10.1051/0004-6361/202558244; arXiv:2602.02836v1)",
+      "detail": "Original discovery from TESS S5 single transit + 19 FEROS RVs. Note: Tables A.1-A.2 of the refereed A&A version returned HTTP 403 and were unread."
+    },
+    {
+      "source": "Hewitt & Carmichael (2026-12-16, arXiv:2612.27380)",
+      "detail": "Lists 75.70 +5.40/-5.00 M_Jup, e = 0.73 +/- 0.01, R = 0.896 +0.054/-0.059 R_Jup credited to Subjak et al."
+    },
+    {
+      "source": "derek/transit-trials PR #832 (TTS-0229, TTS-0320, 2026-12-19)",
+      "detail": "Matched the S5 transit to the Gaia DR4 102-epoch astrometric orbit (P = 141.55 d, e = 0.71, ~76 M_Jup); no S98 transit reported."
+    },
+    {
+      "source": "Skydex PR #3515 (2026-12-24)",
+      "detail": "Catalog row reporting Gaia DR4 mass 70.9 M_Jup and Gaia RVS amplitude ratio test."
+    },
+    {
+      "source": "Espinoza-Retamal et al. (2026-12-22, arXiv:2612.37751)",
+      "detail": "Applied TESS + Gaia DR4 method to two other transiting brown dwarfs (TIC 155947147 b, TIC 393229954 b); cites TIC 13344668 b as known."
+    }
+  ]
+}

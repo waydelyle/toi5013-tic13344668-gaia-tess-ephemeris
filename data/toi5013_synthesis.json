@@ -1,0 +1,248 @@
+{
+  "target": {
+    "name": "TOI-5013",
+    "tic_id": 287494667,
+    "gaia_dr4_source_id": "5221224688997865344",
+    "ra_deg": 123.6328401120731,
+    "dec_deg": -72.24500345299874,
+    "classification": "Dynamically precessing hierarchical triple star A + (Ba + Bb); no planet claim"
+  },
+  "data_scope": {
+    "max_tess_sector_photometry": 98,
+    "tess_sectors_spoc_120s": [
+      62,
+      63,
+      64,
+      65,
+      66,
+      69,
+      87,
+      88,
+      89,
+      90,
+      93,
+      97,
+      98
+    ],
+    "tess_sectors_qlp_pre_spoc": [
+      6,
+      29,
+      30,
+      32,
+      33,
+      35,
+      36,
+      38,
+      39
+    ],
+    "n_canonical_epochs": 52,
+    "n_spoc_epochs": 36,
+    "n_qlp_epochs": 16,
+    "first_bjd_tdb": 2458474.2862373535,
+    "last_bjd_tdb": 2461045.239602443,
+    "future_tess_visibility": "Unobservable by TESS in 2026-2027 (nearest camera approach 24 deg vs ~12 deg half-FOV); ground-based follow-up required."
+  },
+  "gaia_dr4_outer_orbit": {
+    "nss_two_body_orbit": {
+      "period_d": 1382.786852679817,
+      "period_err_d": 19.716879,
+      "eccentricity": 0.08392552938264,
+      "eccentricity_err": 0.031595614,
+      "inclination_deg": 95.38665805360164,
+      "inclination_err_deg": 0.76893324,
+      "arg_periastron_deg": 304.8481170959523,
+      "arg_periastron_err_deg": 17.198465,
+      "t_periastron_d_from_j2017_5": 20.35728442695813,
+      "t_periastron_err_d": 65.69646,
+      "semi_major_axis_mas": 0.739951282915172,
+      "semi_major_axis_err_mas": 0.012199248,
+      "parallax_mas": 0.7814120183702372,
+      "parallax_err_mas": 0.006790069,
+      "significance": 60.65548
+    },
+    "rvs_two_body_orbit": {
+      "period_d": 1387.943629838666,
+      "period_err_d": 24.56788,
+      "eccentricity": 0.1208794459107963,
+      "arg_periastron_deg": 300.7208806401815,
+      "arg_periastron_err_deg": 12.244425,
+      "K1_kms": 11.667535,
+      "K1_err_kms": 2.654933,
+      "gamma_kms": -18.083334
+    },
+    "nss_masses_two_body": {
+      "m1_msun": 1.1982068,
+      "m2_msun": 1.0480886,
+      "fluxratio_g": 0.2360755
+    }
+  },
+  "eclipse_depth_growth_and_precession": {
+    "raw_fixed_1p5px_depths_ppm": {
+      "Y5_S62_S69": {
+        "depth_ppm": 5570.0,
+        "err_ppm": 241.0,
+        "T14_h": 2.39,
+        "T14_err_h": 0.1,
+        "n_events": 15
+      },
+      "Y7_S87_S93": {
+        "depth_ppm": 7845.0,
+        "err_ppm": 258.0,
+        "T14_h": 2.55,
+        "T14_err_h": 0.11,
+        "n_events": 13
+      },
+      "Y8_S97_S98": {
+        "depth_ppm": 8590.0,
+        "err_ppm": 295.0,
+        "T14_h": 2.62,
+        "T14_err_h": 0.13,
+        "n_events": 9
+      },
+      "growth_ratio_Y8_over_Y5": 1.542,
+      "independent_raw_growth_sigma": 7.63,
+      "independent_raw_depths_ppm": [
+        5617.0,
+        8285.0,
+        8739.0
+      ]
+    },
+    "dilution_corrected_fixed_1p5px_depths_ppm": {
+      "neighbor_gaia_id": "5221224688997866496",
+      "neighbor_sep_arcsec": 11.34,
+      "rp_dilution_factor": 1.369,
+      "Y5_S61_S69": {
+        "depth_ppm": 7540.0,
+        "err_ppm": 472.0,
+        "T14_h": 2.47,
+        "T14_err_h": 0.13
+      },
+      "Y7_S87_S93": {
+        "depth_ppm": 10591.0,
+        "err_ppm": 310.0,
+        "T14_h": 2.62,
+        "T14_err_h": 0.06
+      },
+      "Y8_S97_S98": {
+        "depth_ppm": 11853.0,
+        "err_ppm": 433.0,
+        "T14_h": 2.76,
+        "T14_err_h": 0.08
+      },
+      "growth_ratio_Y8_over_Y5": 1.572
+    },
+    "pdcsap_depths_ppm": {
+      "Y5": 7272.0,
+      "Y7": 10183.0,
+      "Y8": 12089.0
+    },
+    "precession_rate": {
+      "joint_mcmc_dbdt_per_yr": -0.0279,
+      "joint_mcmc_err_plus": 0.0049,
+      "joint_mcmc_err_minus": 0.007,
+      "grazing_ld_raw_dbdt_per_yr": -0.0287,
+      "grazing_ld_raw_err_per_yr": 0.0032,
+      "lightcurve_chi2_274_bins": {
+        "constant_geometry": 769.7,
+        "free_depth_per_season": 262.5,
+        "precession": 253.4
+      }
+    },
+    "dynamical_architecture": {
+      "m_A_msun": {
+        "median": 1.17,
+        "plus": 0.09,
+        "minus": 0.09
+      },
+      "m_B_msun": {
+        "median": 1.42,
+        "plus": 0.36,
+        "minus": 0.3
+      },
+      "R_Ba_rsun": {
+        "median": 0.93,
+        "plus": 0.14,
+        "minus": 0.14
+      },
+      "K_Ba_predicted_kms": {
+        "median": 35.0,
+        "plus": 12.0,
+        "minus": 13.0
+      },
+      "hierarchical_ratio_rp_over_ain": 32.25,
+      "mardling_aarseth_crit": 3.76,
+      "prograde_i_mut_low_branch_deg": {
+        "median": 23.8,
+        "note": "Quiescent 20,000-yr REBOUND survival (e_in,max = 0.0015-0.002)"
+      },
+      "prograde_i_mut_high_branch_deg": {
+        "median": 67.3,
+        "note": "Gravitationally bound 20,000 yr, but excites Newtonian ZLK eccentricity cycles (e_in,max = 0.85) unless quenched by GR/tides"
+      }
+    }
+  },
+  "ltte_timing_and_host_attribution": {
+    "fixed_gaia_orbit_timing_only_52_epochs": {
+      "note": "Published Gaia DR4 NSS orbit and masses held fixed; only T0 and P_in free (2 parameters).",
+      "linear_chi2": 126.39,
+      "quadratic_chi2": 125.88,
+      "star_A_published_node_chi2": 429.6,
+      "star_B_published_node_chi2": 38.17,
+      "free_amplitude_chi2": 33.7,
+      "free_amplitude_min": -11.52,
+      "free_amplitude_err_min": 1.2,
+      "wrong_orbit_null_10000_trials_P_400_3000d": {
+        "free_amp_p_vs_linear": 0.0064,
+        "free_amp_p_vs_quadratic": 0.023,
+        "fixed_starB_amp_p_vs_linear": 0.0065,
+        "fixed_starB_amp_p_vs_quadratic": 0.024
+      }
+    },
+    "joint_mcmc_astrometry_rv_timing_52_epochs": {
+      "note": "Joint MCMC fitting Gaia DR4 7-param astrometry covariance + 37 valid Gaia epoch RVs (Student-t nu=3) + 52 TESS eclipse times.",
+      "linear_timing_chi2": 126.39,
+      "star_B_pub_timing_chi2": 33.91,
+      "star_B_pub_astrometry_chi2": 0.07,
+      "star_A_pub_timing_chi2": 74.49,
+      "star_A_pub_astrometry_chi2": 94.2,
+      "star_A_flipped_timing_chi2": 33.98,
+      "star_B_vs_linear_dBIC": 92.0,
+      "star_B_vs_linear_dlnZ": 45.2,
+      "star_B_vs_star_A_pub_dBIC": 133.6,
+      "star_B_vs_star_A_pub_dlnZ": 69.3,
+      "star_B_vs_star_A_flipped_dBIC": 21.1,
+      "star_B_vs_star_A_flipped_dlnZ": 11.7
+    },
+    "rv_outlier_and_blending_caveat": {
+      "extreme_valid_outlier_kms": -146.78,
+      "extreme_valid_outlier_err_kms": 9.57,
+      "student_t3_delta_neg2lnL_K_gt_0": 15.03,
+      "gaussian_jitter_nonpos_resample_frac": 0.207,
+      "inner_8p989d_rv_K_kms": 13.15,
+      "inner_8p989d_rv_dchi2": 15.7,
+      "status": "Star-B host attribution remains explicitly conditional on Gaia RV outlier treatment and spectral blending; ground spectroscopy resolving Ba lines (K_Ba ~ 35 km/s) is decisive."
+    }
+  },
+  "prior_art_disclosures": [
+    {
+      "source": "Gaia DR4 NSS / RVS catalogs",
+      "detail": "Outer 1,382.8 d astrometric/spectroscopic orbit (m1=1.198, m2=1.048 Msun)."
+    },
+    {
+      "source": "Bayesian Exoplanets tess_ebs.csv (2026-11-19)",
+      "detail": "Eclipsing binary classification (P_binary=0.981, P=8.989395 d)."
+    },
+    {
+      "source": "munimtechnologies/gaia-orbit-transits (2026-12-15)",
+      "detail": "Unverified 8.99-d Gaia RV fit (K=19.7 +/- 5.9 km/s)."
+    },
+    {
+      "source": "Zenodo 10.5281/zenodo.25640079 and Skydex PR #3765 (2026-12-25)",
+      "detail": "Catalog row listing the Gaia DR4 1,382.8 d stellar outer orbit."
+    },
+    {
+      "source": "Diogo Semedo (2026-12-28, DOI 10.5281/zenodo.25730884)",
+      "detail": "Unpromoted timing fit in reproducibility bundle gate_g1_full.json (16 chunks, 5 seasons, obs_s=-1.2076 +/- 0.2497, dchi2_lin=1301.0, dchi2_quad=103.2, is_true_det_quad=false, wrong-orbit p=0.08262 over 350 trials; same Star-B sign)."
+    }
+  ]
+}

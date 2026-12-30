@@ -1,0 +1,54 @@
+{
+  "title": "TOI-5013 Dynamical Eclipse Precession and TIC 13344668 b Unreported TESS Sector 98 Transit and Ephemeris from Gaia DR4 and TESS",
+  "upload_type": "publication",
+  "publication_type": "preprint",
+  "version": "v1.0.0",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Lyle, Wayde",
+      "affiliation": "Independent (Isle of Man)",
+      "orcid": "0009-0002-3379-4540"
+    }
+  ],
+  "description": "Two verified Gaia DR4 and TESS time-domain discoveries using TESS photometry through Sector 98 (zero S104-S111 photometry): (1) TOI-5013 (TIC 287494667 / Gaia DR4 5221224688997865344), a dynamically precessing hierarchical triple showing 1.54x fixed 1.5-px raw eclipse depth growth (5,570 to 8,590 ppm; dilution-corrected 7,540 to 11,853 ppm; 7.63 sigma) with db/dt = -0.0287 +/- 0.0032 yr^-1 and 7-year light-travel-time variations matched to the Gaia DR4 1,383-d outer orbit; and (2) TIC 13344668 b (Gaia DR4 2954369296952014976 / Gaia-BDASOI-00953), an unreported TESS Sector 98 second transit (2.372% depth, Z_rms = 9.42 sigma, 0/40,000 moving-block bootstrap exceedances, p < 7.49e-5 95% UB) establishing a unique N = 18 period P = 141.45682 +/- 0.00017 d (1,260x refinement over Gaia DR4; 4,252x over Subjak et al. arXiv v1) and a corrected geocentric next-transit prediction on 2027-01-10 03:14:51 UTC +/- 4.54 min.",
+  "keywords": [
+    "Gaia DR4",
+    "TESS",
+    "TOI-5013",
+    "TIC 287494667",
+    "TIC 13344668 b",
+    "hierarchical triple",
+    "nodal precession",
+    "eclipse timing variations",
+    "brown dwarf",
+    "transit ephemeris"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.1051/0004-6361/202558244",
+      "relation": "cites",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "10.5281/zenodo.25730884",
+      "relation": "cites",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "10.5281/zenodo.25640079",
+      "relation": "cites",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "arXiv:2612.27380",
+      "relation": "cites",
+      "scheme": "arxiv"
+    },
+    {
+      "identifier": "arXiv:2612.37751",
+      "relation": "cites",
+      "scheme": "arxiv"
+    }
+  ]
+}
