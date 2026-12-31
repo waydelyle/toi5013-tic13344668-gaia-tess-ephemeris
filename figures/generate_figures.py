@@ -1,762 +1,1767 @@
 #!/usr/bin/env python3
 """
-Regenerate publication synthesis figures for TOI-5013 (fig1) and
-TIC 13344668 b (fig2) from archived reduced data products, applying
-all post-review figure corrections and lossless palette optimization
-to <= 150 KB for lightweight archive distribution.
+Hardened publication synthesis figure generator, W3C PNG 3rd Edition validator,
+APFS inode containment guard, and atomic multi-figure publisher for:
+  1. TOI-5013 (figures/fig1_toi5013_triple_synthesis.png)
+  2. TIC 13344668 b (figures/fig2_tic13344668_bd_synthesis.png)
 
 Usage:
-    python3 generate_figures.py --toi-dir /path/to/toi5013_data \
-        --tic-dir /path/to/tic13344668_data --out-dir .
-
-Strictly ASCII hyphens (zero Unicode U+2013/U+2014 dashes).
+  python3 figures/generate_figures.py --check-only
+  python3 figures/generate_figures.py --selftest
+  python3 figures/generate_figures.py --output-dir /path/outside/repo
+  python3 figures/generate_figures.py -o /path/outside/repo/fig1.png --figure fig1
 """
 
+import sys
+
+sys.dont_write_bytecode = True
+
 import argparse
-import json
+import errno
+import hashlib
+import io
 import math
 import os
-import sys
+import secrets
+import stat
+import struct
+import tempfile
+import zlib
 from pathlib import Path
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import matplotlib.gridspec as gridspec
-from matplotlib.gridspec import GridSpecFromSubplotSpec
-import numpy as np
-import pandas as pd
-from PIL import Image
-from scipy.ndimage import gaussian_filter
+_SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT = _SCRIPT_DIR.parent
+_VERIF_DIR = ROOT / "verification"
+if str(_VERIF_DIR) not in sys.path:
+    sys.path.insert(0, str(_VERIF_DIR))
+
+import release_guard as rg  # noqa: E402
+import verify_all as va  # noqa: E402
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore[assignment]
+
+_UNSUPPORTED_DIR_FSYNC_ERRNOS = frozenset({
+    errno.EINVAL,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+})
+
+MAX_PNG_BYTES = 148_000
 
 
-def optimize_png_under_limit(src_png: Path, max_bytes: int = 148000) -> int:
-    """Losslessly optimize PNG via adaptive palette quantization (no dithering)
-    to keep crisp vector-style text while strictly meeting <= max_bytes."""
-    img = Image.open(src_png).convert("RGB")
-    best_bytes = None
-    best_p = src_png.with_suffix(".best.png")
+def _require_condition(cond: object, message: str) -> None:
+    rg.require_str(message, "message", non_empty=True)
+    if rg.require_bool(cond, "cond") is not True:
+        raise ValueError(message)
+
+
+def require_ndarray(
+    arr: object,
+    name: str,
+    *,
+    expected_ndim: int | None = None,
+    expected_shape: tuple[int, ...] | None = None,
+    allow_int: bool = True,
+    allow_uint: bool = True,
+    allow_float: bool = True,
+    finite_only: bool = True,
+) -> object:
+    """Strictly validate exact numpy.ndarray (rejecting MaskedArray, bool, timedelta64,
+    and subclasses). Validates expected_shape exact-int dims BEFORE comparing shape."""
+    rg.require_str(name, "name", non_empty=True)
+    rg.require_bool(allow_int, "allow_int")
+    rg.require_bool(allow_uint, "allow_uint")
+    rg.require_bool(allow_float, "allow_float")
+    rg.require_bool(finite_only, "finite_only")
+    if expected_ndim is not None:
+        rg.require_int(expected_ndim, "expected_ndim", min_value=0, max_value=32)
+    if expected_shape is not None:
+        rg.require_exact_sequence(expected_shape, "expected_shape", container_types=(tuple,))
+        for idx, dim in enumerate(expected_shape):
+            rg.require_int(dim, f"expected_shape[{idx}]", min_value=0)
+    if expected_ndim is not None and expected_shape is not None:
+        if len(expected_shape) != expected_ndim:
+            raise ValueError("expected_ndim does not match len(expected_shape)")
+
+    allowed_kinds: set[str] = set()
+    if allow_int:
+        allowed_kinds.add("i")
+    if allow_uint:
+        allowed_kinds.add("u")
+    if allow_float:
+        allowed_kinds.add("f")
+    if not allowed_kinds:
+        raise ValueError("At least one numeric ndarray dtype kind must be allowed")
+
+    if np is None:
+        raise RuntimeError("numpy is unavailable in this interpreter environment")
+    if type(arr) is not np.ndarray:
+        raise TypeError(f"{name} must be exact numpy.ndarray, got {type(arr).__name__}")
+    if arr.dtype.kind not in allowed_kinds:
+        raise TypeError(
+            f"{name} dtype kind {arr.dtype.kind!r} ({arr.dtype}) is not permitted"
+        )
+    if expected_ndim is not None and arr.ndim != expected_ndim:
+        raise ValueError(f"{name} ndim {arr.ndim} != expected {expected_ndim}")
+    if expected_shape is not None and arr.shape != expected_shape:
+        raise ValueError(f"{name} shape {arr.shape} != expected {expected_shape}")
+    if finite_only and arr.dtype.kind == "f":
+        if not bool(np.all(np.isfinite(arr))):
+            raise ValueError(f"{name} contains non-finite values")
+    return arr
+
+
+def _select_figures(selection: object) -> tuple[str, ...]:
+    """Validate exact str BEFORE checking == 'all' and return selected canonical figure keys."""
+    sel = rg.require_str(selection, "figure", non_empty=True)
+    if sel == "all":
+        return ("fig1", "fig2")
+    if sel in rg.CANONICAL_FIGURES:
+        return (sel,)
+    raise ValueError(f"Unknown figure selector {sel!r}; expected 'all', 'fig1', or 'fig2'")
+
+
+def validate_png_full(data: bytes, *, name: str = "png") -> dict[str, int]:
+    """Validate PNG with full W3C PNG 3rd Edition parser plus Pillow verify()/load()
+    (with graceful stdlib fallback when running under -S without Pillow)."""
+    info = rg.validate_png_bytes(data, name=name)
+    if Image is not None:
+        with Image.open(io.BytesIO(data)) as img_v:
+            img_v.verify()
+        with Image.open(io.BytesIO(data)) as img_l:
+            img_l.load()
+            if img_l.format != "PNG":
+                raise ValueError(f"{name}: Pillow format mismatch {img_l.format!r}")
+            if img_l.size != (info["width"], info["height"]):
+                raise ValueError(
+                    f"{name}: Pillow size {img_l.size} != IHDR {(info['width'], info['height'])}"
+                )
+    return info
+
+
+def _dir_ancestry_dev_inos(dir_path: Path) -> set[tuple[int, int]]:
+    """Collect (st_dev, st_ino) for dir_path and all ancestor directories up to /."""
+    if type(dir_path) not in (Path, type(Path("/"))):
+        raise TypeError(f"dir_path must be exact Path, got {type(dir_path).__name__}")
+    cur = dir_path
+    seen: set[tuple[int, int]] = set()
+    while True:
+        st = os.lstat(str(cur))
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"Ancestor is not a real directory: {cur}")
+        pair = (st.st_dev, st.st_ino)
+        if pair in seen:
+            break
+        seen.add(pair)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return seen
+
+
+def _collect_repo_file_inodes(repo_root: Path) -> set[tuple[int, int]]:
+    """Collect (st_dev, st_ino) for all tracked regular files in repo_root."""
+    if type(repo_root) not in (Path, type(Path("/"))):
+        raise TypeError(f"repo_root must be exact Path, got {type(repo_root).__name__}")
+    inodes: set[tuple[int, int]] = set()
+    for rel in sorted(rg.EXPECTED_TRACKED_FILES):
+        p = repo_root / rel
+        if p.exists():
+            st = os.lstat(str(p))
+            if stat.S_ISREG(st.st_mode):
+                inodes.add((st.st_dev, st.st_ino))
+    return inodes
+
+
+def _plan_output_targets(
+    repo_root: Path,
+    *,
+    figure_arg: str | None,
+    output_dir_arg: str | None,
+    output_path_arg: str | None,
+) -> dict[str, object]:
+    """Validate CLI output targets with APFS inode-based repository containment."""
+    if figure_arg is not None:
+        rg.require_str(figure_arg, "figure", non_empty=True)
+    if output_dir_arg is not None:
+        rg.require_str(output_dir_arg, "output_dir", non_empty=True)
+    if output_path_arg is not None:
+        rg.require_str(output_path_arg, "output", non_empty=True)
+    if output_dir_arg is not None and output_path_arg is not None:
+        raise ValueError("Cannot specify both --output-dir and -o/--output")
+
+    resolved_root = rg.resolve_safe_posix_path(repo_root, allow_nonexistent_leaf=False)
+    resolved_figs = rg.resolve_safe_posix_path(
+        resolved_root / "figures", allow_nonexistent_leaf=False
+    )
+    st_root = os.lstat(str(resolved_root))
+    st_figs = os.lstat(str(resolved_figs))
+    if not stat.S_ISDIR(st_root.st_mode) or not stat.S_ISDIR(st_figs.st_mode):
+        raise ValueError("Repository root and figures directory must be real directories")
+
+    root_dev_ino = (st_root.st_dev, st_root.st_ino)
+    figs_dev_ino = (st_figs.st_dev, st_figs.st_ino)
+    repo_file_inodes = _collect_repo_file_inodes(resolved_root)
+
+    if output_path_arg is not None:
+        resolved_out = rg.resolve_safe_posix_path(
+            output_path_arg, allow_nonexistent_leaf=True
+        )
+        leaf = rg.validate_png_leaf_name(resolved_out.name)
+        parent_dir = resolved_out.parent
+        try:
+            st_parent = os.lstat(str(parent_dir))
+        except FileNotFoundError as exc:
+            raise ValueError(f"Output parent directory does not exist: {parent_dir}") from exc
+        if stat.S_ISLNK(st_parent.st_mode) or not stat.S_ISDIR(st_parent.st_mode):
+            raise ValueError(f"Output parent is not a real directory: {parent_dir}")
+
+        parent_ancestors = _dir_ancestry_dev_inos(parent_dir)
+        is_in_repo = root_dev_ino in parent_ancestors
+        parent_dev_ino = (st_parent.st_dev, st_parent.st_ino)
+
+        if figure_arg is None:
+            inferred = [k for k, fn in rg.CANONICAL_FIGURES.items() if fn == leaf]
+            if len(inferred) == 1:
+                selected = (inferred[0],)
+            else:
+                raise ValueError(
+                    f"Ambiguous figure for -o {output_path_arg!r}; "
+                    f"specify --figure fig1 or --figure fig2"
+                )
+        else:
+            selected = _select_figures(figure_arg)
+            if len(selected) != 1:
+                raise ValueError("-o/--output requires a single figure (--figure fig1 or fig2)")
+
+        fig_key = selected[0]
+        if is_in_repo:
+            if parent_dev_ino != figs_dev_ino:
+                raise ValueError(
+                    f"In-repository writes are restricted to figures/ only: {resolved_out}"
+                )
+            canonical_name = rg.CANONICAL_FIGURES[fig_key]
+            if leaf != canonical_name:
+                raise ValueError(
+                    f"In-repository write must use exact canonical filename "
+                    f"{canonical_name!r}, got {leaf!r}"
+                )
+        target_dir = parent_dir
+        create_dir = False
+        targets = ((fig_key, leaf),)
+    else:
+        selected = _select_figures(figure_arg if figure_arg is not None else "all")
+        if output_dir_arg is None:
+            target_dir = resolved_figs
+            is_in_repo = True
+            create_dir = False
+        else:
+            target_dir = rg.resolve_safe_posix_path(
+                output_dir_arg, allow_nonexistent_leaf=True
+            )
+            if os.path.lexists(str(target_dir)):
+                st_td = os.lstat(str(target_dir))
+                if stat.S_ISLNK(st_td.st_mode) or not stat.S_ISDIR(st_td.st_mode):
+                    raise ValueError(f"Output directory is not a real directory: {target_dir}")
+                td_ancestors = _dir_ancestry_dev_inos(target_dir)
+                is_in_repo = root_dev_ino in td_ancestors
+                td_dev_ino = (st_td.st_dev, st_td.st_ino)
+                if is_in_repo and td_dev_ino != figs_dev_ino:
+                    raise ValueError(
+                        f"In-repository --output-dir is restricted to figures/ only: {target_dir}"
+                    )
+                create_dir = False
+            else:
+                parent_dir = target_dir.parent
+                try:
+                    st_parent = os.lstat(str(parent_dir))
+                except FileNotFoundError as exc:
+                    raise ValueError(
+                        f"Parent of --output-dir does not exist: {parent_dir}"
+                    ) from exc
+                if stat.S_ISLNK(st_parent.st_mode) or not stat.S_ISDIR(st_parent.st_mode):
+                    raise ValueError(
+                        f"Parent of --output-dir is not a real directory: {parent_dir}"
+                    )
+                parent_ancestors = _dir_ancestry_dev_inos(parent_dir)
+                if root_dev_ino in parent_ancestors:
+                    raise ValueError(
+                        f"Creating new directories inside repository is forbidden: {target_dir}"
+                    )
+                is_in_repo = False
+                create_dir = True
+        targets = tuple((fk, rg.CANONICAL_FIGURES[fk]) for fk in selected)
+
+    # Check existing entries in target_dir for symlinks, alias collisions, and external hardlinks
+    if not create_dir:
+        existing_names = os.listdir(str(target_dir))
+        for _fk, leaf_name in targets:
+            for entry_name in existing_names:
+                if not rg.names_are_apfs_aliases(entry_name, leaf_name):
+                    continue
+                entry_path = target_dir / entry_name
+                st_ent = os.lstat(str(entry_path))
+                if stat.S_ISLNK(st_ent.st_mode) or not stat.S_ISREG(st_ent.st_mode):
+                    raise ValueError(
+                        f"Existing target entry is not a regular file: {entry_path}"
+                    )
+                if is_in_repo and entry_name != leaf_name:
+                    raise ValueError(
+                        f"Case/Unicode alias spelling {entry_name!r} conflicts with canonical "
+                        f"filename {leaf_name!r} inside repository"
+                    )
+                if not is_in_repo and (st_ent.st_dev, st_ent.st_ino) in repo_file_inodes:
+                    raise ValueError(
+                        f"Refusing to target external hardlink to repository file: {entry_path}"
+                    )
+
+    return {
+        "repo_root": resolved_root,
+        "target_dir": target_dir,
+        "is_in_repo": is_in_repo,
+        "create_dir": create_dir,
+        "targets": targets,
+    }
+
+
+def _fsync_dir_fd(dir_fd: int) -> None:
+    """Fsync an open directory descriptor, ignoring only unsupported-fsync errnos."""
+    rg.require_int(dir_fd, "dir_fd", min_value=0)
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno in _UNSUPPORTED_DIR_FSYNC_ERRNOS:
+            return
+        raise
+
+
+def _publish_figures_atomically(
+    out_dir_path: str,
+    planned_writes: tuple[tuple[str, bytes], ...],
+) -> list[Path]:
+    """Atomically publish one or more validated PNG payloads into out_dir_path via dir_fd
+    with O_CREAT|O_EXCL temps, upfront hardlink backups, spelling-only APFS alias matching,
+    durability fsync before backup removal, strict rollback with failed-restore retention,
+    and separated post-commit cleanup."""
+    dir_str = rg.require_str(out_dir_path, "out_dir_path", non_empty=True)
+    resolved_dir = rg.resolve_safe_posix_path(dir_str, allow_nonexistent_leaf=False)
+    dir_str = str(resolved_dir)
+    st_expected = os.lstat(dir_str)
+    if stat.S_ISLNK(st_expected.st_mode) or not stat.S_ISDIR(st_expected.st_mode):
+        raise ValueError(f"out_dir_path must be an existing non-symlink directory: {dir_str}")
+
+    rg.require_exact_sequence(
+        planned_writes, "planned_writes", container_types=(tuple, list), min_len=1
+    )
+    seen_folded: set[tuple[str, str]] = set()
+    validated_writes: list[tuple[str, bytes]] = []
+    for idx, pair in enumerate(planned_writes):
+        rg.require_exact_sequence(
+            pair, f"planned_writes[{idx}]", container_types=(tuple,), min_len=2, max_len=2
+        )
+        fname = rg.validate_png_leaf_name(pair[0])
+        payload = rg.require_bytes(pair[1], f"planned_writes[{idx}][1]", min_len=57)
+        folded = rg.fold_apfs_name(fname)
+        if folded in seen_folded:
+            raise ValueError(f"Duplicate/alias target filename in publish batch: {fname!r}")
+        seen_folded.add(folded)
+        validated_writes.append((fname, payload))
+
+    dir_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = os.open(dir_str, dir_flags)
+    try:
+        st_open = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_open.st_mode) or (st_open.st_dev, st_open.st_ino) != (
+            st_expected.st_dev,
+            st_expected.st_ino,
+        ):
+            raise ValueError(f"Directory identity changed during open: {dir_str}")
+
+        # Initialize ALL rollback structures BEFORE entering try:
+        created_temps: list[str] = []
+        staged_files: list[tuple[str, str]] = []
+        backups: list[tuple[str, str]] = []
+        target_to_aliases: dict[str, list[tuple[str, str]]] = {}
+        backed_up_targets: set[str] = set()
+        exact_backup_names: set[str] = set()
+        swapped_targets: list[str] = []
+        removed_aliases: list[tuple[str, str]] = []
+        committed = False
+
+        try:
+            # Phase 1: Create, register immediately after os.open, write, and fsync all temps
+            open_tmp_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            for idx, (target_name, payload) in enumerate(validated_writes):
+                tfd: int | None = None
+                tmp_name = ""
+                for _attempt in range(16):
+                    candidate = f".pub_tmp_{os.getpid()}_{idx}_{secrets.token_hex(8)}.tmp"
+                    try:
+                        tfd = os.open(candidate, open_tmp_flags, 0o644, dir_fd=dir_fd)
+                        tmp_name = candidate
+                        created_temps.append(tmp_name)
+                        break
+                    except FileExistsError:
+                        continue
+                if tfd is None:
+                    raise OSError("Unable to allocate unique O_CREAT|O_EXCL temporary file")
+                try:
+                    view = memoryview(payload)
+                    written = 0
+                    total = len(payload)
+                    while written < total:
+                        n_bytes = os.write(tfd, view[written:])
+                        if n_bytes <= 0:
+                            raise OSError("Short write while staging temporary PNG")
+                        written += n_bytes
+                    os.fsync(tfd)
+                finally:
+                    os.close(tfd)
+                staged_files.append((target_name, tmp_name))
+
+            # Phase 2: Prepare ALL upfront hardlink backups BEFORE the first swap
+            # Match ONLY by NFC/NFD case-folded spelling, NEVER by shared inode!
+            existing_entries = os.listdir(dir_fd)
+            for idx, (target_name, _payload) in enumerate(validated_writes):
+                aliases_for_target: list[tuple[str, str]] = []
+                for entry_name in existing_entries:
+                    if not rg.names_are_apfs_aliases(entry_name, target_name):
+                        continue
+                    st_ent = os.lstat(entry_name, dir_fd=dir_fd)
+                    if stat.S_ISLNK(st_ent.st_mode) or not stat.S_ISREG(st_ent.st_mode):
+                        raise ValueError(
+                            f"Refusing to replace non-regular entry {entry_name!r}"
+                        )
+                    bak_name = ""
+                    linked = False
+                    for _attempt in range(16):
+                        cand_bak = (
+                            f".pub_bak_{os.getpid()}_{idx}_{secrets.token_hex(8)}.tmp"
+                        )
+                        try:
+                            os.link(
+                                entry_name,
+                                cand_bak,
+                                src_dir_fd=dir_fd,
+                                dst_dir_fd=dir_fd,
+                            )
+                            bak_name = cand_bak
+                            backups.append((entry_name, bak_name))
+                            linked = True
+                            break
+                        except FileExistsError:
+                            continue
+                    if not linked:
+                        raise OSError(
+                            f"Unable to allocate unique hardlink backup for {entry_name!r}"
+                        )
+                    backed_up_targets.add(target_name)
+                    if entry_name == target_name:
+                        exact_backup_names.add(target_name)
+                    else:
+                        aliases_for_target.append((entry_name, bak_name))
+                if aliases_for_target:
+                    target_to_aliases[target_name] = aliases_for_target
+
+            # Phase 3: Remove spelling-only aliases and atomically replace all targets
+            for target_name, tmp_name in staged_files:
+                for alias_name, bak_name in target_to_aliases.get(target_name, ()):
+                    os.unlink(alias_name, dir_fd=dir_fd)
+                    removed_aliases.append((alias_name, bak_name))
+                os.replace(tmp_name, target_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                if tmp_name in created_temps:
+                    created_temps.remove(tmp_name)
+                swapped_targets.append(target_name)
+
+            # Phase 4: Commit durability fsync BEFORE unlinking backups while rollback state is intact
+            _fsync_dir_fd(dir_fd)
+            committed = True
+
+        except BaseException as orig_exc:
+            rollback_errors: list[str] = []
+            failed_restore_backups: set[str] = set()
+
+            # R1: Unlink any remaining unswapped temp files
+            for tmp_name in list(created_temps):
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    rollback_errors.append(
+                        f"failed to remove temp {os.path.join(dir_str, tmp_name)}: {exc}"
+                    )
+
+            # R2: Remove newly created targets that had no exact-name prior file
+            for target_name in reversed(swapped_targets):
+                if target_name not in exact_backup_names:
+                    try:
+                        os.unlink(target_name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        rollback_errors.append(
+                            f"failed to remove newly created target "
+                            f"{os.path.join(dir_str, target_name)}: {exc}"
+                        )
+
+            # R3: Restore all backed-up originals (os.replace with unlink+link fallback)
+            for orig_name, bak_name in reversed(backups):
+                bak_full = os.path.join(dir_str, bak_name)
+                needs_restore = True
+                try:
+                    st_orig = os.lstat(orig_name, dir_fd=dir_fd)
+                    st_bak = os.lstat(bak_name, dir_fd=dir_fd)
+                    if (st_orig.st_dev, st_orig.st_ino) == (st_bak.st_dev, st_bak.st_ino):
+                        needs_restore = False
+                except FileNotFoundError:
+                    needs_restore = True
+                except OSError:
+                    needs_restore = True
+
+                if not needs_restore:
+                    continue
+
+                restored = False
+                replace_err: OSError | None = None
+                try:
+                    os.replace(bak_name, orig_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    restored = True
+                except OSError as exc:
+                    replace_err = exc
+
+                if not restored:
+                    fallback_err: OSError | None = None
+                    try:
+                        try:
+                            os.unlink(orig_name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            pass
+                        os.link(bak_name, orig_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        restored = True
+                    except OSError as exc:
+                        fallback_err = exc
+
+                    if not restored:
+                        # RETAIN failed-restore backup on disk (NEVER unlink in R4)
+                        failed_restore_backups.add(bak_name)
+                        rollback_errors.append(
+                            f"failed to restore {orig_name!r} from retained backup {bak_full} "
+                            f"(replace_err={replace_err}; fallback_err={fallback_err})"
+                        )
+
+            # R4: Unlink remaining backup files EXCEPT any failed-restore backups
+            for _orig_name, bak_name in backups:
+                if bak_name in failed_restore_backups:
+                    continue
+                try:
+                    os.unlink(bak_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    rollback_errors.append(
+                        f"failed to remove backup {os.path.join(dir_str, bak_name)}: {exc}"
+                    )
+
+            # R5: Rollback directory fsync; append any failure into rollback_errors
+            try:
+                _fsync_dir_fd(dir_fd)
+            except OSError as exc:
+                rollback_errors.append(f"rollback dir fsync failed: {exc}")
+
+            # R6: Surface rollback errors chained from orig_exc, or re-raise orig_exc
+            if rollback_errors:
+                raise OSError(
+                    f"Atomic publish failed ({orig_exc}); rollback errors: "
+                    + "; ".join(rollback_errors)
+                ) from orig_exc
+            raise
+
+        # Separated Post-Commit Cleanup (OUTSIDE rollback except block!)
+        # Committed targets are NEVER deleted or reverted here.
+        if committed:
+            leftover_backups: list[str] = []
+            cleanup_errors: list[str] = []
+            for _orig_name, bak_name in backups:
+                removed = False
+                last_err: OSError | None = None
+                for _attempt in range(3):
+                    try:
+                        os.unlink(bak_name, dir_fd=dir_fd)
+                        removed = True
+                        break
+                    except FileNotFoundError:
+                        removed = True
+                        break
+                    except OSError as exc:
+                        last_err = exc
+                if not removed:
+                    leftover_backups.append(bak_name)
+                    cleanup_errors.append(
+                        f"leftover backup {bak_name!r}: {last_err}"
+                    )
+            try:
+                _fsync_dir_fd(dir_fd)
+            except OSError as exc:
+                cleanup_errors.append(f"post-cleanup dir fsync failed: {exc}")
+            if cleanup_errors:
+                raise OSError(
+                    f"Publish committed but post-commit cleanup encountered errors "
+                    f"(leftover backups={leftover_backups}): " + "; ".join(cleanup_errors)
+                )
+
+    finally:
+        os.close(dir_fd)
+
+    return [resolved_dir / fname for fname, _ in validated_writes]
+
+
+def _optimize_png_bytes(raw_png_bytes: bytes, *, max_bytes: int = MAX_PNG_BYTES) -> bytes:
+    """Losslessly optimize PNG bytes in memory via adaptive palette quantization
+    (no dithering) strictly under max_bytes without creating temporary disk files."""
+    rg.require_bytes(raw_png_bytes, "raw_png_bytes", min_len=57)
+    rg.require_int(max_bytes, "max_bytes", min_value=1024)
+    if Image is None:
+        raise RuntimeError("Pillow is required to optimize figures")
+
+    with Image.open(io.BytesIO(raw_png_bytes)) as src:
+        img = src.convert("RGB")
+
+    best_payload: bytes | None = None
     for scale in (1.0, 0.92, 0.85, 0.78, 0.72):
         w = int(round(img.width * scale))
         h = int(round(img.height * scale))
         work = img if scale == 1.0 else img.resize((w, h), Image.Resampling.LANCZOS)
         for n_colors in (128, 96, 64, 48):
-            q = work.quantize(colors=n_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
-            tmp = src_png.with_suffix(".opt.png")
-            q.save(tmp, format="PNG", optimize=True, compress_level=9)
-            sz = tmp.stat().st_size
-            if sz <= max_bytes:
-                tmp.replace(src_png)
-                best_p.unlink(missing_ok=True)
-                return sz
-            if best_bytes is None or sz < best_bytes:
-                best_bytes = sz
-                tmp.replace(best_p)
-            else:
-                tmp.unlink(missing_ok=True)
-    if best_p.exists():
-        best_p.replace(src_png)
-    return src_png.stat().st_size
+            q = work.quantize(
+                colors=n_colors,
+                method=Image.Quantize.FASTOCTREE,
+                dither=Image.Dither.NONE,
+            )
+            buf = io.BytesIO()
+            q.save(buf, format="PNG", optimize=True, compress_level=9)
+            cand = buf.getvalue()
+            if len(cand) <= max_bytes:
+                return cand
+            if best_payload is None or len(cand) < len(best_payload):
+                best_payload = cand
+    if best_payload is None:
+        raise RuntimeError("Failed to encode optimized PNG bytes")
+    return best_payload
 
 
-def build_fig1_toi5013(toi_dir: Path, out_path: Path) -> None:
-    """Regenerate fig1_toi5013_triple_synthesis.png with reconciled chi2 and
-    explicit raw + dilution-corrected fixed 1.5-px depths."""
-    sys.path.insert(0, str(toi_dir))
-    import precess as pr
+def _render_fig1_bytes(bytes_cache: dict[str, bytes]) -> bytes:
+    """Render TOI-5013 publication synthesis figure directly from verified data/ artifacts."""
+    rg.require_exact_dict(bytes_cache, "bytes_cache")
+    if np is None or Image is None:
+        raise RuntimeError("numpy, matplotlib, and Pillow are required to render figures")
+    import matplotlib
 
-    plt.rcParams.update({
-        "font.family": ["DejaVu Sans", "Arial"],
-        "font.size": 9.3,
-        "axes.unicode_minus": False,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.edgecolor": "#8a8a8a",
-        "axes.linewidth": 0.8,
-        "xtick.color": "#555555",
-        "ytick.color": "#555555",
-        "axes.labelcolor": "#191919",
-        "text.color": "#191919",
-        "axes.titlelocation": "left",
-    })
-    B, A, AQ, INK, G2, GR = "#257de0", "#f47230", "#00b894", "#191919", "#555555", "#e4e4e4"
-    yr = lambda t: 2000.0 + (np.asarray(t) - 2451544.5) / 365.25
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
-    R = pr.load("joint_mcmc.json")
-    J = pr.load("joint_precession.json")
-    C = R["comparisons"]
-    INN = pr.load("inner_rv_test.json")
-    RB = pr.load("rebound.json")
-    rc = np.load(pr.OUT + "/rebound_curves.npz")
-    rng = np.random.default_rng(7)
-
-    fig = plt.figure(figsize=(16.0, 13.4), facecolor="white")
-    gs = fig.add_gridspec(2, 2, left=0.055, right=0.985, top=0.875, bottom=0.05, hspace=0.34, wspace=0.17)
-
-    def head(ax, l, t, s):
-        ax.set_title(f"{l}   {t}", fontsize=11.8, fontweight="bold", pad=36)
-        ax.annotate(s, (0, 1), xytext=(0, 6), textcoords="offset points",
-                    xycoords="axes fraction", fontsize=8.4, linespacing=1.35, color=G2, va="bottom")
-
-    qfmt = lambda d, f=2: f"{d['median']:.{f}f} (+{d['plus']:.{f}f}, -{d['minus']:.{f}f})"
-
-    # Panel A: O-C Timing
-    ax = fig.add_subplot(gs[0, 0])
-    n, t, s = pr.timing()
-    tref = np.round(t.mean())
-    lin = np.polyfit(n, t - tref, 1, w=1.0 / s)
-    N_grid = np.arange(-190, 200, 1.0)
-    L_grid = tref + np.polyval(lin, N_grid)
-    dt = pd.read_csv(pr.OUT + "/toi5013_timing_canonical.csv")
-    oc = (t - tref - np.polyval(lin, n)) * 1440.0
-
-    def curves(name, host, node, nd):
-        m = pr.Triple(host, node)
-        z = np.load(f"{pr.OUT}/chain_{name}.npz")
-        X = np.vstack([z["best"], z["X"][rng.integers(0, len(z["X"]), nd)]])
-        P = m.parts(X)
-        c11, c12, c22 = P["lin_cov"]
-        g = rng.normal(size=(2, len(X)))
-        g[:, 0] = 0
-        l1 = np.sqrt(c11)
-        l2 = c12 / l1
-        T0 = P["T0"] + m.t0 + l1 * g[0]
-        Pi = P["Pin"] + l2 * g[0] + np.sqrt(np.maximum(c22 - l2 ** 2, 0)) * g[1]
-        c = T0[:, None] + Pi[:, None] * N_grid[None]
-        o = P["o"]
-        o = {k: v[:, None] if np.ndim(v) else v for k, v in o.items()}
-        amp = -o["tB_min"] if host == "B" else o["tA_min"]
-        z_ = pr.z_unit(c, o["P"], o["e"], o["w"], o["tp"])
-        return (c + amp * z_ / 1440.0 - L_grid[None]) * 1440.0
-
-    cb = curves("hostB", "B", "published", 4000)
-    ca = curves("hostA", "A", "published", 4)
-    pc = np.percentile(cb[1:], [2.5, 16, 50, 84, 97.5], 0)
-    x = yr(L_grid)
-    f0, f1 = 2026.02, 2028.0
-    ax.axvspan(f0, f1, color="#f3f3f3", lw=0, zorder=0)
-    ax.text((f0 + f1) / 2, 31.5, "Forecast from data\nto Jan 2026 (<= S98)", ha="center", va="top", fontsize=8.4, color=G2)
-    ax.axhline(0, color=G2, ls=(0, (5, 3)), lw=1.3, zorder=1)
-    ax.fill_between(x, pc[0], pc[4], color=B, alpha=0.16, lw=0)
-    ax.fill_between(x, pc[1], pc[3], color=B, alpha=0.32, lw=0)
-    ax.plot(x, pc[2], color=B, lw=2.0)
-    ax.plot(x, ca[0], color=A, lw=2.0, ls=(0, (6, 2)))
-
-    for src, mk, lab in (("SPOC", "o", "TESS SPOC 120 s (n = %d)"), ("QLP", "s", "TESS QLP FFI (n = %d)")):
-        idx = (dt.source == src).values
-        ax.errorbar(yr(t[idx]), oc[idx], s[idx] * 1440.0, fmt=mk, ms=5.3 if mk == "o" else 4.8,
-                    color=INK, mfc=INK if mk == "o" else "white", mec=INK, elinewidth=0.8, lw=0, label=lab % idx.sum(), zorder=4)
-
-    c2 = lambda k: R["runs"][k]["best"]["chi2_timing"]
-    c2_ast_a = R["runs"]["hostA"]["best"]["chi2_astrometry"]
-    h = [
-        plt.Line2D([], [], color=B, lw=2),
-        plt.Line2D([], [], color=A, lw=2, ls=(0, (6, 2))),
-        plt.Line2D([], [], color=G2, lw=1.3, ls=(0, (5, 3))),
-    ]
-    hh, ll = ax.get_legend_handles_labels()
-    ax.legend(
-        hh + h,
-        ll + [
-            f"Joint MCMC Star B (timing chi2 {c2('hostB'):.1f}; 1 and 2 sigma)",
-            f"Joint MCMC Star A, pub. node (timing chi2 {c2('hostA'):.1f}, ast. {c2_ast_a:.1f}; rejected)",
-            f"Linear ephemeris (timing chi2 {c2('linear'):.1f})",
-        ],
-        loc="lower left", fontsize=8.1, frameon=False, ncol=1, handlelength=2.4,
+    syn = rg.require_exact_dict(
+        rg.parse_strict_json(
+            bytes_cache["data/toi5013_synthesis.json"], name="data/toi5013_synthesis.json"
+        ),
+        "toi5013_synthesis",
     )
-    ax.set_xlim(2018.3, 2028.0)
-    ax.set_ylim(-54, 33)
-    ax.set_xticks(range(2019, 2029))
-    ax.set_ylabel("Eclipse time minus linear ephemeris (min)")
-    ax.set_xlabel("Year")
-    ax.grid(axis="y", color=GR, lw=0.6)
-    ax.set_axisbelow(True)
-    head(
-        ax, "A", "Eclipse times follow the Star B light-travel delay",
-        f"Joint MCMC: Star B vs lin dBIC {C['B_over_linear']['dBIC']:.1f} (dlnZ {C['B_over_linear']['dlnZ']:.1f}); "
-        f"vs Star A dBIC {C['B_over_hostA']['dBIC']:.1f} (incl. Star A ast. chi2 {c2_ast_a:.1f}).\n"
-        f"Fixed Gaia orbit timing chi2 (52 ep.): Star B 38.2, Linear 126.4, Star A 429.6. Panel B tests 180-deg flip."
+    timing_rows = rg.parse_strict_csv(
+        bytes_cache["data/toi5013_timing_canonical.csv"],
+        name="data/toi5013_timing_canonical.csv",
+        expected_header=va.TOI5013_TIMING_HEADER,
+        line_ending="lf",
+    )
+    dd_rows = rg.parse_strict_csv(
+        bytes_cache["data/toi5013_depth_duration.csv"],
+        name="data/toi5013_depth_duration.csv",
+        expected_header=va.TOI5013_DEPTH_HEADER,
+        line_ending="crlf",
+    )
+    ephem27 = rg.parse_strict_csv(
+        bytes_cache["data/toi5013_ephemeris_2027.csv"],
+        name="data/toi5013_ephemeris_2027.csv",
+        expected_header=va.TOI5013_EPHEM_2027_HEADER,
+        line_ending="crlf",
     )
 
-    # Panel B: Gaia Epoch RVs
-    ax = fig.add_subplot(gs[0, 1])
-    T = np.linspace(2456870, 2458900, 500)
-    tv, v, ev = pr.epoch_rv(True)
-    ta, va, ea = pr.epoch_rv(False)
-    bad = ~np.isin(ta, tv)
+    def bjd_to_yr(bjd_arr: object) -> object:
+        arr = require_ndarray(bjd_arr, "bjd_arr", expected_ndim=1, allow_float=True)
+        return 2000.0 + (arr - 2451544.5) / 365.25
 
-    def rvc(name, nd=3000):
-        z = np.load(f"{pr.OUT}/chain_{name}.npz")
-        X = np.vstack([z["best"], z["X"][rng.integers(0, len(z["X"]), nd)]])
-        o = pr.unpack(X)
-        return o["gamma"][:, None] + o["KA_kms"][:, None] * pr.rv_unit(T[None], *(o[k][:, None] for k in ("P", "e", "w", "tp")))
+    t_bjd = np.array([rg.parse_strict_float(r["t_mid_bjd"], "t_mid_bjd") for r in timing_rows], dtype=float)
+    s_min = np.array([rg.parse_strict_float(r["sigma_t_days"], "sigma_t_days") * 1440.0 for r in timing_rows], dtype=float)
+    oc_min = np.array([rg.parse_strict_float(r["oc_linear_min"], "oc_linear_min") for r in timing_rows], dtype=float)
+    sources = [r["source"] for r in timing_rows]
+    require_ndarray(t_bjd, "t_bjd", expected_shape=(52,))
+    require_ndarray(s_min, "s_min", expected_shape=(52,))
+    require_ndarray(oc_min, "oc_min", expected_shape=(52,))
 
-    rb = np.percentile(rvc("hostB")[1:], [2.5, 16, 50, 84, 97.5], 0)
-    rf = np.percentile(rvc("hostA_flipped")[1:], 50, 0)
-    pub = pr.V["center_of_mass_velocity"] + pr.V["semi_amplitude_primary"] * pr.rv_unit(
-        T, pr.V["period"], pr.V["eccentricity"], np.radians(pr.V["arg_periastron"]), pr.V["t_periastron"]
+    orb = syn["gaia_dr4_outer_orbit"]["nss_two_body_orbit"]
+    ms = syn["gaia_dr4_outer_orbit"]["nss_masses_two_body"]
+    p_out = rg.require_real(orb["period_d"], "period_d")
+    e_out = rg.require_real(orb["eccentricity"], "eccentricity")
+    om_rad = math.radians(rg.require_real(orb["arg_periastron_deg"], "arg_periastron_deg"))
+    tp_d = rg.require_real(orb["t_periastron_d_from_j2017_5"], "t_periastron_d_from_j2017_5")
+    inc_rad = math.radians(rg.require_real(orb["inclination_deg"], "inclination_deg"))
+    m1 = rg.require_real(ms["m1_msun"], "m1_msun")
+    m2 = rg.require_real(ms["m2_msun"], "m2_msun")
+    a_rel = ((m1 + m2) * (p_out / 365.25) ** 2) ** (1.0 / 3.0)
+    tau_a_min = (a_rel * m2 / (m1 + m2)) * math.sin(inc_rad) * va.AU_LIGHT_SEC / 60.0
+    tau_b_min = (a_rel * m1 / (m1 + m2)) * math.sin(inc_rad) * va.AU_LIGHT_SEC / 60.0
+
+    t_grid = np.linspace(2458350.0, 2461800.0, 400)
+    z_grid = np.array(
+        [va.z_unit_scalar(float(ti), p_out, e_out, om_rad, tp_d) for ti in t_grid],
+        dtype=float,
     )
-    ax.fill_between(yr(T), rb[0], rb[4], color=B, alpha=0.14, lw=0)
-    ax.fill_between(yr(T), rb[1], rb[3], color=B, alpha=0.28, lw=0)
-    ax.plot(yr(T), rb[2], color=B, lw=2.0, label="Joint Student-t3 fit, pub. node (1-2 sig)")
-    ax.plot(yr(T), pub, color=INK, lw=1.6, ls=(0, (1.5, 1.5)),
-            label=f"Gaia rvs_two_body_orbit (omega {pr.V['arg_periastron']:.1f} deg, K {pr.V['semi_amplitude_primary']:.1f})")
-    ax.plot(yr(T), rf, color=A, lw=2.0, ls=(0, (6, 2)), label="Joint fit if pair on Star A (flipped node)")
-    ax.errorbar(yr(tv), v, ev, fmt="o", ms=3.8, color="#9a9a9a", elinewidth=0.6, lw=0, label=f"Gaia epoch RV, valid (n = {len(tv)})", zorder=2)
-    ax.errorbar(yr(ta[bad]), va[bad], ea[bad], fmt="o", ms=3.8, color="#b5b5b5", mfc="white", elinewidth=0.5, lw=0,
-                label=f"Flagged by Gaia, not fitted (n = {bad.sum()})", zorder=2)
-    ed = np.quantile(tv, np.linspace(0, 1, 7))
-    k_bin = np.clip(np.searchsorted(ed, tv, side="right") - 1, 0, 5)
-    mu = np.linspace(-90, 60, 3001)
-    s_t = R["runs"]["hostB"]["posterior"]["srv_kms"]["median"]
+    require_ndarray(z_grid, "z_grid", expected_shape=(400,))
 
-    def rob(vv, ee):
-        lp = -2.0 * np.log1p((vv[None] - mu[:, None]) ** 2 / (ee ** 2 + s_t ** 2)[None] / 3.0).sum(1)
-        c = np.cumsum(np.exp(lp - lp.max()))
-        return np.interp([0.16, 0.5, 0.84], c / c[-1], mu)
-
-    bn = np.array([(tv[k_bin == j].mean(), *rob(v[k_bin == j], ev[k_bin == j])) for j in range(6)])
-    ax.errorbar(yr(bn[:, 0]), bn[:, 2], [bn[:, 2] - bn[:, 1], bn[:, 3] - bn[:, 2]], fmt="D", ms=7.8,
-                color=INK, mec="white", mew=1.2, elinewidth=1.5, lw=0, label="Robust mean, 6 equal-count bins", zorder=5)
-    ax.set_xlim(yr(T[0]), yr(T[-1]))
-    YL = (-136, 32)
-    offs = (v < YL[0]) | (v > YL[1])
-    ax.set_ylim(*YL)
-    ax.text(0.985, 0.975, f"{offs.sum()} valid points outside range (incl. -146.8 km/s outlier)",
-            transform=ax.transAxes, ha="right", va="top", fontsize=8.2, color=G2)
-    ax.legend(loc="lower left", fontsize=7.9, frameon=False, ncol=2, columnspacing=1.2, handlelength=2.2)
-    ax.set_ylabel("Radial velocity of the Gaia spectrum, Star A (km/s)")
-    ax.set_xlabel("Year")
-    ax.grid(axis="y", color=GR, lw=0.6)
-    ax.set_axisbelow(True)
-    e_ = INN["valid_epochs"]
-    head(
-        ax, "B", "Star A's Gaia RV sign breaks the node degeneracy",
-        f"Student-t3 Star B vs flipped A: dBIC {C['B_over_hostA_flipped']['dBIC']:.1f}, dlnZ {C['B_over_hostA_flipped']['dlnZ']:.1f} "
-        f"(Gaussian+jitter weakened by -146.8 km/s outlier).\n"
-        f"An 8.989-d term (K {e_['K_inner']:.1f} km/s, dchi2 {e_['dchi2_inner']:.1f}) is also in Gaia RVs; host ID conditional on spectra."
+    # Compute mean offset so fixed curve aligns with linear-detrended O-C baseline
+    z_obs = np.array(
+        [va.z_unit_scalar(float(ti), p_out, e_out, om_rad, tp_d) for ti in t_bjd],
+        dtype=float,
     )
+    w_obs = 1.0 / (s_min ** 2)
+    off_b = float(np.sum(w_obs * (oc_min - (-tau_b_min * z_obs))) / np.sum(w_obs))
+    off_a = float(np.sum(w_obs * (oc_min - (+tau_a_min * z_obs))) / np.sum(w_obs))
 
-    # Panel C: Depth (BOTH raw and dilution-corrected), Duration, Impact Parameter
-    sub = GridSpecFromSubplotSpec(3, 1, gs[1, 0], hspace=0.14)
-    axs = [fig.add_subplot(sub[i]) for i in range(3)]
-    z = np.load(pr.OUT + "/chain_joint.npz")
-    D = pd.read_csv(pr.OUT + "/toi5013_depth_duration.csv")
-    ty = yr(z["tt"])
-    XM = (2018.3, 2028.0)
-
-    for a_, key, sc in ((axs[0], "D", 1e-4), (axs[1], "T14", 1.0)):
-        p = z[key] * sc
-        a_.fill_between(ty, p[0], p[4], color=B, alpha=0.16, lw=0)
-        a_.fill_between(ty, p[1], p[3], color=B, alpha=0.32, lw=0)
-        a_.plot(ty, p[2], color=B, lw=2.0, label="Precession fit (dil-corr)")
-
-    for ds, mk, c, off, lab in (
-        ("QLP", "s", AQ, -0.05, "QLP FFI"),
-        ("TPF1.5", "o", INK, 0.0, "TPF 1.5 px (dil-corr: 7,540->11,853 ppm)"),
-        ("PRF_diff", "^", A, 0.06, "PRF diff image"),
-    ):
-        d = D[D.dataset == ds]
-        axs[0].errorbar(d.year + off, d.depth_ppm / 1e4, d.depth_err_ppm / 1e4, fmt=mk, ms=6.6,
-                        color=c, mec="white", mew=0.8, elinewidth=1.2, lw=0, label=lab, zorder=4)
-        if ds != "PRF_diff":
-            axs[1].errorbar(d.year + off, d.T14_h, d.T14_err_h, fmt=mk, ms=6.6,
-                            color=c, mec="white", mew=0.8, elinewidth=1.2, lw=0, zorder=4)
-
-    tpf_years = D[D.dataset == "TPF1.5"]["year"].values
-    raw_depths_pct = np.array([5570.0, 7845.0, 8590.0]) / 1e4
-    raw_errs_pct = np.array([241.0, 258.0, 295.0]) / 1e4
-    axs[0].errorbar(tpf_years - 0.02, raw_depths_pct, raw_errs_pct, fmt="o", ms=6.5,
-                    color="#7b2cbf", mfc="white", mec="#7b2cbf", mew=1.5, elinewidth=1.3, lw=0,
-                    label="TPF 1.5 px (raw: 5,570->8,590 ppm, 1.54x)", zorder=5)
-
-    d_qlp = D[D.dataset == "QLP"]
-    for y_, s_ in zip(d_qlp.year, d_qlp.season):
-        axs[0].text(y_, 0.03 if s_ != "Y1" else 0.34, s_, ha="center", va="bottom", fontsize=8.3, color=G2)
-
-    axs[0].set_ylabel("Eclipse depth (%)")
-    axs[0].set_ylim(0.0, 1.85)
-    axs[0].legend(loc="upper left", fontsize=7.5, frameon=False, ncol=2, columnspacing=0.9, handletextpad=0.4)
-    axs[1].set_ylabel("Duration T14 (h)")
-    axs[1].set_ylim(1.2, 3.25)
-
-    bd = z["X"][:, list(z["names"]).index("bdot_yr")]
-    yref = yr(pr.TREF)
-    db = np.percentile(bd[:, None] * (ty - yref)[None], [2.5, 16, 50, 84, 97.5], 0)
-    a_ = axs[2]
-    a_.fill_between(ty, db[0], db[4], color=B, alpha=0.16, lw=0)
-    a_.fill_between(ty, db[1], db[3], color=B, alpha=0.32, lw=0)
-    a_.plot(ty, db[2], color=B, lw=2.0)
-
-    hR, lR = [], []
-    RAMP = ["#b9a9f5", "#9179ea", "#6a4ce2", "#3f259f"]
-    for im, c in zip((10, 20, 30, 40), RAMP):
-        tt, bb = rc[f"1_{im}_t"], rc[f"1_{im}_b"]
-        o = np.argsort(tt)
-        g = tt[o]
-        g = g + (0 if g[0] > 2e6 else 2.4e6)
-        yv = bb[o] - np.interp(pr.TREF, g, bb[o])
-        a_.plot(yr(g), yv, color=c, lw=1.8, ls=(0, (4, 1.5)))
-        hR.append(plt.Line2D([], [], color=c, lw=1.8, ls=(0, (4, 1.5))))
-        val_r = [r for r in RB["short_runs"] if r["i_mut"] == im and r["sign"] == 1][0]["dbdt_per_yr"]
-        lR.append(f"{im} deg ({val_r:.4f})")
-
-    a_.set_ylabel("Change in impact\nparameter b")
-    a_.set_xlabel("Year")
-    a_.set_ylim(-0.19, 0.37)
-    a_.legend(hR, lR, title="REBOUND N-body: mutual inclination (db/dt per yr)", title_fontsize=8.2,
-              fontsize=8.1, loc="upper right", ncol=4, frameon=False, columnspacing=1.0, handlelength=1.8, borderaxespad=0.1)
-
-    for i, a_ in enumerate(axs):
-        a_.set_xlim(*XM)
-        a_.axvspan(f0, f1, color="#f3f3f3", lw=0, zorder=0)
-        a_.grid(axis="y", color=GR, lw=0.6)
-        a_.set_axisbelow(True)
-        a_.set_xticks(range(2019, 2029))
-        a_.tick_params(labelbottom=(i == 2))
-        a_.yaxis.set_label_coords(-0.062, 0.5)
-
-    M = J["lightcurve_models"]
-    head(
-        axs[0], "C", "1.54x fixed 1.5-px depth growth and nodal precession",
-        f"db/dt = {qfmt(J['posterior']['bdot_per_yr'], 4)} yr^-1 (grazing LD: -0.0287 +/- 0.0032 yr^-1); raw 1.54x (7.63 sig).\n"
-        f"LC chi2 ({M['n_bins']} bins): constant {M['constant']['chi2']:.0f}, free depth {M['scale']['chi2']:.0f}, precession {M['precession']['chi2']:.0f}."
-    )
-
-    # Panel D: Folds (dil-corr plotted, BOTH dil-corr and raw explicitly annotated) + Corner
-    sub = GridSpecFromSubplotSpec(1, 2, gs[1, 1], width_ratios=[1.05, 1.30], wspace=0.28)
-    ax = fig.add_subplot(sub[0])
-    m_j = pr.Joint()
-    best = z["best"]
-    raw_map = {"Y5": "5570 +/- 241", "Y7": "7845 +/- 258", "Y8": "8590 +/- 295"}
-    for i, (d, yl) in enumerate(zip(m_j.S[2:], ("Y5", "Y7", "Y8"))):
-        mod = -m_j.deficit(best[None], d["xs"], d["t"], np.array([8.98938]))[0].reshape(-1, d["ns"]).mean(1)
-        W = 1.0 / d["e"]
-        H = np.array([np.ones_like(d["x"]), d["x"]]).T
-        c_lin = np.linalg.lstsq(H * W[:, None], (d["y"] - 1.0 - mod) * W, rcond=None)[0]
-        off_y = -i * 2.15
-        ax.errorbar(d["x"] * 24.0, (d["y"] - 1.0 - H @ c_lin) * 100.0 + off_y, d["e"] * 100.0,
-                    fmt="o", ms=3.8, color=INK, elinewidth=0.7, lw=0)
-        xx = np.linspace(-2.9, 2.9, 300)
-        ax.plot(xx, -m_j.deficit(best[None], xx / 24.0, d["t"], np.array([8.98938]))[0][0] * 100.0 + off_y, color=B, lw=2.0, zorder=3)
-        r = D[(D.dataset == "TPF1.5") & (D.season == yl)].iloc[0]
-        ax.text(-2.92, off_y + 0.34,
-                f"{yl} ({r.sectors}): dil {r.depth_ppm:.0f}+/-{r.depth_err_ppm:.0f} | raw {raw_map[yl]} ppm",
-                fontsize=7.5, va="bottom")
-
-    ax.set_xlim(-3.0, 3.0)
-    ax.set_ylim(-5.95, 0.85)
-    ax.set_xlabel("Hours from mid-eclipse")
-    ax.set_ylabel("Dil-corr relative flux (%), offset 2.15")
-    ax.grid(axis="y", color=GR, lw=0.6)
-    ax.set_axisbelow(True)
-    p_ = J["posterior"]
-    im_j = J["i_mut"]
-    head(
-        ax, "D", "Fixed 1.5-px folds (dil-corr & raw) and joint posterior",
-        f"m_B = {qfmt(p_['mB'])} Msun. Prograde i_mut: {im_j['low_branch']['median']:.0f} deg (quiescent) or "
-        f"{im_j['high_branch']['median']:.0f} deg (ZLK cycles w/o GR/tides).\n"
-        f"Folds show dil-corr flux (1.37x neighbor RP factor); raw fixed 1.5-px depths listed per season."
-    )
-
-    cs = GridSpecFromSubplotSpec(3, 3, sub[1], hspace=0.08, wspace=0.08)
-    idx_c, w_c = z["idx"], z["w"]
-    imf = np.where(z["im"] > 90, 180 - z["im"], z["im"])
-    S_arr = [np.exp(z["X"][idx_c, list(z["names"]).index("ln_mB")]), imf, bd[idx_c] * 100.0]
-    lab = ["m_B (Msun)", "i_mut (deg)", "db/dt (0.01 / yr)"]
-    rg = [(0.7, 2.8), (10, 85), (-5.0, -1.4)]
-    TK = [[1, 2], [20, 40, 60, 80], [-4, -3, -2]]
-    for i in range(3):
-        for j in range(3):
-            if j > i:
-                continue
-            a_ = fig.add_subplot(cs[i, j])
-            if i == j:
-                a_.hist(S_arr[i], bins=60, range=rg[i], weights=w_c, color=B, alpha=0.45, lw=0)
-                a_.set_yticks([])
-                a_.spines["left"].set_visible(False)
-            else:
-                H, xe, ye = np.histogram2d(S_arr[j], S_arr[i], bins=70, range=[rg[j], rg[i]], weights=w_c)
-                H = gaussian_filter(H, 1.6)
-                sH = np.sort(H.ravel())[::-1]
-                cu = np.cumsum(sH) / sH.sum()
-                lv = [sH[np.searchsorted(cu, f)] for f in (0.95, 0.68)]
-                xc, yc = (xe[1:] + xe[:-1]) / 2, (ye[1:] + ye[:-1]) / 2
-                a_.contourf(xc, yc, H.T, levels=lv + [H.max() * 1.01], colors=["#bcd8f7", "#6ba7ea"])
-                a_.contour(xc, yc, H.T, levels=lv, colors=[B], linewidths=1.0)
-                a_.set_ylim(*rg[i])
-            a_.set_xlim(*rg[j])
-            a_.tick_params(labelbottom=(i == 2), labelleft=(j == 0 and i > 0), labelsize=8.1)
-            a_.set_xticks(TK[j])
-            a_.set_yticks([] if i == j else TK[i])
-            if i == 2:
-                a_.set_xlabel(lab[j])
-            if j == 0 and i > 0:
-                a_.set_ylabel(lab[i])
-                a_.yaxis.set_label_coords(-0.32, 0.5)
-            if i == 0:
-                a_.text(1.12, 0.92,
-                        f"Contours: 68% and 95%\nl(G) = {qfmt(p_['l_G'])}\nR_Ba = {qfmt(p_['R_Ba_rsun'])} Rsun\n"
-                        f"K_Ba = {qfmt(p_['K_Ba_kms'], 0)} km/s\ni_mut folded to 0-90 deg",
-                        transform=a_.transAxes, fontsize=8.4, va="top", color=G2, linespacing=1.45)
-
-    fig.suptitle(
-        "TOI-5013 (TIC 287494667): 1.54x Fixed 1.5-px Eclipse Depth Growth & Dynamical Precession in a Hierarchical Triple",
-        x=0.055, y=0.985, ha="left", fontsize=14.0, fontweight="bold",
-    )
-    fig.savefig(out_path, dpi=135)
-    plt.close(fig)
-    sz = optimize_png_under_limit(out_path, max_bytes=148000)
-    print(f"Generated {out_path.name}: {sz:,} bytes ({sz/1024:.1f} KB)")
-
-
-def solve_kepler(M: np.ndarray, e: float) -> np.ndarray:
-    E = M + e * np.sin(M)
-    for _ in range(15):
-        E -= (E - e * np.sin(E) - M) / (1.0 - e * np.cos(E))
-    return E
-
-
-def true_anomaly_from_M(M: np.ndarray, e: float) -> np.ndarray:
-    E = solve_kepler(M, e)
-    return 2.0 * np.arctan2(math.sqrt(1.0 + e) * np.sin(0.5 * E), math.sqrt(1.0 - e) * np.cos(0.5 * E))
-
-
-def plot_2d_contours(ax, x, y, color, label, filled=False, linestyle="-", lw=1.6, bins=45):
-    H, xedges, yedges = np.histogram2d(x, y, bins=bins)
-    H = gaussian_filter(H.T, sigma=1.1)
-    H_flat = np.sort(H.ravel())[::-1]
-    cdf = np.cumsum(H_flat) / np.sum(H_flat)
-    lvl68 = H_flat[np.searchsorted(cdf, 0.6827)]
-    lvl95 = H_flat[np.searchsorted(cdf, 0.9545)]
-    xc = 0.5 * (xedges[:-1] + xedges[1:])
-    yc = 0.5 * (yedges[:-1] + yedges[1:])
-    if filled:
-        ax.contourf(xc, yc, H, levels=[lvl95, lvl68, H.max() * 1.1], colors=[color, color], alpha=[0.18, 0.36])
-    ax.contour(xc, yc, H, levels=[lvl95, lvl68], colors=[color], linewidths=[lw * 0.85, lw], linestyles=[linestyle, linestyle])
-    ax.plot([], [], color=color, lw=lw + 0.3, linestyle=linestyle, label=label)
-
-
-def build_fig2_tic13344668(tic_dir: Path, out_path: Path) -> None:
-    """Regenerate fig2_tic13344668_bd_synthesis.png with moving-block bootstrap
-    significance (0/40,000, p < 7.49e-5 95% UB, Z_rms = 9.42 sigma), corrected
-    geocentric 03:14:51 UTC clock time, sigma in Panel A, and demoted mass framing."""
-    syn = json.load(open(tic_dir / "tic13344668_synthesis.json"))
-    df_s5 = pd.read_csv(tic_dir / "s5_raw_ffi_lc.csv")
-    df_s98 = pd.read_csv(tic_dir / "s98_sky_pca_lc.csv")
-    df_mf = pd.read_csv(tic_dir / "s98_matched_filter_scan.csv")
-    df_ast = pd.read_csv(tic_dir / "gaia_astrometry_al_phased.csv")
-    df_rvs = pd.read_csv(tic_dir / "gaia_rvs_epochs_phased.csv")
-    diff_npz = np.load(tic_dir / "s98_diff_image.npz")
-    s_m1 = np.load(tic_dir / "mcmc_model1_samples.npz")
-    s_m2 = np.load(tic_dir / "mcmc_model2_samples.npz")
-    s_ast = np.load(tic_dir / "mcmc_astonly_samples.npz")
+    ep27_bjd = np.array([rg.parse_strict_float(r["mid_bjd_tdb"], "ep27_bjd") for r in ephem27], dtype=float)
+    ep27_oc = np.array([rg.parse_strict_float(r["ltte_oc_vs_linear_min"], "ep27_oc") for r in ephem27], dtype=float)
+    ep27_depth = np.array([rg.parse_strict_int(r["depth_dil_corr_ppm"], "ep27_depth") / 1e4 for r in ephem27], dtype=float)
+    ep27_lo = np.array([rg.parse_strict_int(r["depth_lo68_ppm"], "ep27_lo") / 1e4 for r in ephem27], dtype=float)
+    ep27_hi = np.array([rg.parse_strict_int(r["depth_hi68_ppm"], "ep27_hi") / 1e4 for r in ephem27], dtype=float)
+    ep27_t14 = np.array([rg.parse_strict_float(r["T14_h"], "ep27_t14") for r in ephem27], dtype=float)
+    ep27_t14_e = np.array([rg.parse_strict_float(r["T14_err_h"], "ep27_t14_e") for r in ephem27], dtype=float)
 
     plt.rcParams.update({
         "font.family": "DejaVu Sans",
-        "font.size": 9.3,
-        "axes.titlesize": 10.3,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 9.3,
-        "xtick.labelsize": 8.3,
-        "ytick.labelsize": 8.3,
-        "legend.fontsize": 7.8,
-        "axes.linewidth": 0.9,
+        "font.size": 9.0,
+        "axes.unicode_minus": False,
+        "axes.spines.top": False,
+        "axes.spines.right": False,
+        "axes.edgecolor": "#666666",
+        "axes.linewidth": 0.8,
+        "axes.titlelocation": "left",
+    })
+    col_b, col_a, col_aq, col_ink, col_g2, col_gr = (
+        "#257de0", "#f47230", "#00b894", "#191919", "#555555", "#e4e4e4"
+    )
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.0, 11.2), facecolor="white")
+    fig.subplots_adjust(left=0.06, right=0.97, top=0.89, bottom=0.065, hspace=0.32, wspace=0.20)
+
+    # Panel A: Eclipse Timing O-C
+    ax = axes[0, 0]
+    ax.axvspan(2026.02, 2028.05, color="#f3f3f3", lw=0, zorder=0)
+    ax.axhline(0.0, color=col_g2, ls="--", lw=1.2, label="Linear ephemeris (chi2 = 126.4)")
+    ax.plot(bjd_to_yr(t_grid), -tau_b_min * z_grid + off_b, color=col_b, lw=2.0, label="Fixed Gaia DR4 Star B (chi2 = 38.2)")
+    ax.plot(bjd_to_yr(t_grid), +tau_a_min * z_grid + off_a, color=col_a, lw=1.8, ls=(0, (5, 2)), label="Fixed Gaia DR4 Star A (chi2 = 429.6)")
+    ax.plot(bjd_to_yr(ep27_bjd), ep27_oc, color="#1b4f72", lw=1.8, ls=":", label="2027 forecast (40 epochs)")
+    for src, mk, mfc, lab in (
+        ("SPOC", "o", col_ink, "TESS SPOC 120 s (n = 36)"),
+        ("QLP", "s", "white", "TESS QLP FFI (n = 16)"),
+    ):
+        mask = np.array([s == src for s in sources], dtype=bool)
+        ax.errorbar(
+            bjd_to_yr(t_bjd[mask]), oc_min[mask], yerr=s_min[mask],
+            fmt=mk, ms=4.8, color=col_ink, mfc=mfc, mec=col_ink, elinewidth=0.8, lw=0, label=lab, zorder=4
+        )
+    ax.set_xlim(2018.4, 2028.1)
+    ax.set_ylim(-50.0, 35.0)
+    ax.set_xlabel("Year")
+    ax.set_ylabel("Eclipse O-C vs linear ephemeris (min)")
+    ax.set_title("A. 7-Year LTTE Timing (52 Canonical TESS Epochs <= S98)", fontweight="bold")
+    ax.grid(axis="y", color=col_gr, lw=0.6)
+    ax.legend(loc="lower left", fontsize=7.6, frameon=False)
+
+    # Panel B: Raw vs Dilution-Corrected Fixed 1.5-px Eclipse Depths
+    ax = axes[0, 1]
+    ax.axvspan(2026.02, 2028.05, color="#f3f3f3", lw=0, zorder=0)
+    for ds, mk, col, mfc, lab in (
+        ("QLP", "s", col_aq, col_aq, "QLP FFI"),
+        ("TPF1.5", "o", col_ink, col_ink, "TPF 1.5 px dil-corr (7,540 -> 11,853 ppm)"),
+        ("PRF_diff", "^", col_a, col_a, "PRF difference image"),
+        ("TPF1.5_raw", "o", "#7b2cbf", "white", "TPF 1.5 px raw (5,570 -> 8,590 ppm, 1.54x)"),
+    ):
+        sub = [r for r in dd_rows if r["dataset"] == ds]
+        yrs = np.array([rg.parse_strict_float(r["year"], "year") for r in sub], dtype=float)
+        dep = np.array([rg.parse_strict_float(r["depth_ppm"], "depth") / 1e4 for r in sub], dtype=float)
+        err = np.array([rg.parse_strict_float(r["depth_err_ppm"], "depth_err") / 1e4 for r in sub], dtype=float)
+        ax.errorbar(yrs, dep, yerr=err, fmt=mk, ms=6.0, color=col, mfc=mfc, mec=col, mew=1.3, elinewidth=1.1, lw=0, label=lab, zorder=4)
+    ax.fill_between(bjd_to_yr(ep27_bjd), ep27_lo, ep27_hi, color=col_b, alpha=0.22, lw=0, label="2027 dil-corr 68% forecast")
+    ax.plot(bjd_to_yr(ep27_bjd), ep27_depth, color=col_b, lw=1.9)
+    ax.set_xlim(2018.4, 2028.1)
+    ax.set_ylim(0.0, 1.75)
+    ax.set_xlabel("Year")
+    ax.set_ylabel("Eclipse depth (%)")
+    ax.set_title("B. 1.54x Raw & Dilution-Corrected Depth Growth (7.63 sigma)", fontweight="bold")
+    ax.grid(axis="y", color=col_gr, lw=0.6)
+    ax.legend(loc="upper left", fontsize=7.5, frameon=False)
+
+    # Panel C: Eclipse Duration Broadening T14
+    ax = axes[1, 0]
+    ax.axvspan(2026.02, 2028.05, color="#f3f3f3", lw=0, zorder=0)
+    for ds, mk, col, mfc, lab in (
+        ("QLP", "s", col_aq, col_aq, "QLP FFI"),
+        ("TPF1.5", "o", col_ink, col_ink, "TPF 1.5 px dil-corr (2.47 -> 2.76 h)"),
+        ("TPF1.5_raw", "o", "#7b2cbf", "white", "TPF 1.5 px raw (2.39 -> 2.62 h)"),
+    ):
+        sub = [r for r in dd_rows if r["dataset"] == ds and r["T14_h"] != ""]
+        yrs = np.array([rg.parse_strict_float(r["year"], "year") for r in sub], dtype=float)
+        t14 = np.array([rg.parse_strict_float(r["T14_h"], "T14_h") for r in sub], dtype=float)
+        t14e = np.array([rg.parse_strict_float(r["T14_err_h"], "T14_err_h") for r in sub], dtype=float)
+        ax.errorbar(yrs, t14, yerr=t14e, fmt=mk, ms=6.0, color=col, mfc=mfc, mec=col, mew=1.3, elinewidth=1.1, lw=0, label=lab, zorder=4)
+    ax.fill_between(bjd_to_yr(ep27_bjd), ep27_t14 - ep27_t14_e, ep27_t14 + ep27_t14_e, color=col_b, alpha=0.22, lw=0, label="2027 forecast T14")
+    ax.plot(bjd_to_yr(ep27_bjd), ep27_t14, color=col_b, lw=1.9)
+    ax.set_xlim(2018.4, 2028.1)
+    ax.set_ylim(1.3, 3.25)
+    ax.set_xlabel("Year")
+    ax.set_ylabel("Eclipse duration T14 (hours)")
+    ax.set_title("C. Duration Broadening & Nodal Precession (db/dt = -0.0287/yr)", fontweight="bold")
+    ax.grid(axis="y", color=col_gr, lw=0.6)
+    ax.legend(loc="lower right", fontsize=7.6, frameon=False)
+
+    # Panel D: Chi2 & Evidence Summary
+    ax = axes[1, 1]
+    fixed = syn["ltte_timing_and_host_attribution"]["fixed_gaia_orbit_timing_only_52_epochs"]
+    jm = syn["ltte_timing_and_host_attribution"]["joint_mcmc_astrometry_rv_timing_52_epochs"]
+    lc_c2 = syn["eclipse_depth_growth_and_precession"]["precession_rate"]["lightcurve_chi2_274_bins"]
+    labels = [
+        "Fixed Star B\n(timing chi2)",
+        "Fixed Linear\n(timing chi2)",
+        "Fixed Star A\n(timing chi2)",
+        "Precession\n(274-bin LC)",
+        "Constant geom.\n(274-bin LC)",
+    ]
+    vals = [
+        fixed["star_B_published_node_chi2"],
+        fixed["linear_chi2"],
+        fixed["star_A_published_node_chi2"],
+        lc_c2["precession"],
+        lc_c2["constant_geometry"],
+    ]
+    cols = [col_b, col_g2, col_a, col_aq, "#8d99ae"]
+    x_pos = np.arange(len(labels))
+    bars = ax.bar(x_pos, vals, color=cols, width=0.58)
+    for bar, v in zip(bars, vals):
+        ax.text(bar.get_x() + bar.get_width() / 2.0, v + 14.0, f"{v:.1f}", ha="center", va="bottom", fontsize=8.2, fontweight="bold")
+    ax.set_xticks(x_pos)
+    ax.set_xticklabels(labels, fontsize=7.8)
+    ax.set_ylim(0.0, 880.0)
+    ax.set_ylabel("Chi-squared")
+    ax.set_title("D. Reconciled Timing & Light-Curve Fit Statistics", fontweight="bold")
+    ax.grid(axis="y", color=col_gr, lw=0.6)
+    summary_txt = (
+        f"Joint MCMC Star B vs Linear: dBIC = {jm['star_B_vs_linear_dBIC']:.1f}, dlnZ = {jm['star_B_vs_linear_dlnZ']:.1f}\n"
+        f"Joint MCMC Star B vs Star A: dBIC = {jm['star_B_vs_star_A_pub_dBIC']:.1f} (Star A ast. chi2 = {jm['star_A_pub_astrometry_chi2']:.1f})\n"
+        f"Wrong-orbit null (10,000 trials): p_lin = 0.0064, p_quad = 0.0230"
+    )
+    ax.text(
+        0.02, 0.96, summary_txt, transform=ax.transAxes, va="top", ha="left", fontsize=7.6,
+        bbox=dict(boxstyle="round,pad=0.3", fc="#f8f9fa", ec="#cccccc")
+    )
+
+    fig.suptitle(
+        "TOI-5013 (TIC 287494667): 1.54x Fixed 1.5-px Eclipse Depth Growth & Dynamical Precession",
+        x=0.06, y=0.965, ha="left", fontsize=13.5, fontweight="bold",
+    )
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=135)
+    plt.close(fig)
+    return _optimize_png_bytes(buf.getvalue(), max_bytes=MAX_PNG_BYTES)
+
+
+def _render_fig2_bytes(bytes_cache: dict[str, bytes]) -> bytes:
+    """Render TIC 13344668 b publication synthesis figure directly from verified data/ artifacts."""
+    rg.require_exact_dict(bytes_cache, "bytes_cache")
+    if np is None or Image is None:
+        raise RuntimeError("numpy, matplotlib, and Pillow are required to render figures")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    syn = rg.require_exact_dict(
+        rg.parse_strict_json(
+            bytes_cache["data/tic13344668_synthesis.json"], name="data/tic13344668_synthesis.json"
+        ),
+        "tic13344668_synthesis",
+    )
+    cyc_rows = rg.parse_strict_csv(
+        bytes_cache["data/tic13344668_s32_cycle_check.csv"],
+        name="data/tic13344668_s32_cycle_check.csv",
+        expected_header=va.TIC_S32_CYCLE_HEADER,
+        line_ending="lf",
+    )
+    pred_rows = rg.parse_strict_csv(
+        bytes_cache["data/transit_predictions_2027_2028.csv"],
+        name="data/transit_predictions_2027_2028.csv",
+        expected_header=va.TIC_PRED_HEADER,
+        line_ending="crlf",
+    )
+
+    plt.rcParams.update({
+        "font.family": "DejaVu Sans",
+        "font.size": 9.0,
+        "axes.unicode_minus": False,
         "axes.spines.top": True,
         "axes.spines.right": True,
-        "axes.edgecolor": "#333333",
-        "xtick.color": "#111111",
-        "ytick.color": "#111111",
-        "axes.labelcolor": "#111111",
-        "text.color": "#111111",
+        "axes.edgecolor": "#444444",
+        "axes.linewidth": 0.85,
         "axes.titlelocation": "left",
     })
 
-    fig = plt.figure(figsize=(15.5, 11.6), facecolor="white")
-    outer = gridspec.GridSpec(2, 2, figure=fig, hspace=0.31, wspace=0.22, left=0.055, right=0.975, top=0.905, bottom=0.055)
+    fig, axes = plt.subplots(2, 2, figsize=(15.0, 11.0), facecolor="white")
+    fig.subplots_adjust(left=0.06, right=0.97, top=0.885, bottom=0.065, hspace=0.33, wspace=0.22)
 
-    m1_post = syn["joint_mcmc_and_dynamics"]["models"]["model1_gaia_transits_subjakM1"]["posterior"]
+    # Panel A: Cycle-Count Alias Elimination (N = 16..20)
+    ax = axes[0, 0]
+    n_cyc = np.array([rg.parse_strict_int(r["N_cycles"], "N_cycles") for r in cyc_rows], dtype=int)
+    z_gaia = np.array([abs(rg.parse_strict_float(r["z_vs_GaiaDR4"], "z_gaia")) for r in cyc_rows], dtype=float)
+    z_sub = np.array([abs(rg.parse_strict_float(r["z_vs_Subjak2026"], "z_sub")) for r in cyc_rows], dtype=float)
+    require_ndarray(n_cyc, "n_cyc", expected_shape=(5,), allow_float=False)
+    require_ndarray(z_gaia, "z_gaia", expected_shape=(5,))
+    require_ndarray(z_sub, "z_sub", expected_shape=(5,))
+
+    w = 0.34
+    ax.bar(n_cyc - w / 2.0, z_gaia, width=w, color="#1d3557", label="|z| vs Gaia DR4")
+    ax.bar(n_cyc + w / 2.0, z_sub, width=w, color="#2a9d8f", label="|z| vs Subjak v1 FEROS")
+    ax.axhline(3.0, color="#c1121f", ls="--", lw=1.1, label="3-sigma threshold")
+    ax.set_xticks(n_cyc)
+    ax.set_xticklabels([f"N={n}" for n in n_cyc])
+    ax.set_ylabel("Period tension |z| (sigma)")
+    ax.set_ylim(0.0, 102.0)
+    ax.set_title("A. Unique N = 18 Lock & Alias Rejection (N = 17 S32 Kill)", fontweight="bold")
+    ax.grid(axis="y", alpha=0.25, ls=":")
+    ax.legend(loc="upper right", fontsize=7.6)
+    ax.text(
+        0.03, 0.94,
+        "N = 18: P = 141.45682 +/- 0.00017 d (|z| = 1.07 sig)\n"
+        "N = 17: S32 dip = -0.111 +/- 0.065% (38.8 sig kill)",
+        transform=ax.transAxes, va="top", ha="left", fontsize=7.6,
+        bbox=dict(boxstyle="round,pad=0.3", fc="#f8f9fa", ec="#cccccc"),
+    )
+
+    # Panel B: Period Uncertainty Collapse & 2027-2028 Propagation
+    ax = axes[0, 1]
+    k_vals = np.array([rg.parse_strict_int(r["epoch_k_from_S5"], "k") for r in pred_rows], dtype=int)
+    sig_this_d = np.array([rg.parse_strict_float(r["sigma_days"], "sigma_d") for r in pred_rows], dtype=float)
+    sig_gaia_d = np.array([rg.parse_strict_float(r["gaia_dr4_propagated_1sigma_days"], "g_d") for r in pred_rows], dtype=float)
+    sig_sub_d = np.array([rg.parse_strict_float(r["subjak_v1_propagated_1sigma_days"], "s_d") for r in pred_rows], dtype=float)
+    require_ndarray(k_vals, "k_vals", expected_shape=(6,), allow_float=False)
+
+    ax.semilogy(k_vals, sig_sub_d, "s-", color="#8d99ae", lw=1.8, ms=6.0, label="Subjak v1 (14.2 - 17.6 d)")
+    ax.semilogy(k_vals, sig_gaia_d, "D-", color="#2a9d8f", lw=1.8, ms=6.0, label="Gaia DR4 (4.2 - 5.2 d)")
+    ax.semilogy(k_vals, sig_this_d, "o-", color="#c1121f", lw=2.2, ms=6.5, label="This Work (4.54 - 5.67 min)")
+    ax.set_xticks(k_vals)
+    ax.set_xticklabels([f"k={k}\n{r['utc_date']}" for k, r in zip(k_vals, pred_rows)], fontsize=7.4)
+    ax.set_ylabel("Propagated 1-sigma transit uncertainty (days)")
+    ax.set_ylim(1e-3, 40.0)
+    ax.set_title("B. Period Precision Collapse: 1,260x (DR4) / 4,252x (v1)", fontweight="bold")
+    ax.grid(True, alpha=0.25, ls=":")
+    ax.legend(loc="center right", fontsize=7.8)
+
+    # Panel C: Corrected Geocentric LTT UTC Ephemeris (k = 21..26)
+    ax = axes[1, 0]
+    ra_deg = rg.require_real(syn["target"]["ra_deg"], "ra_deg")
+    dec_deg = rg.require_real(syn["target"]["dec_deg"], "dec_deg")
+    bjd_pts = np.array([rg.parse_strict_float(r["bjd_tdb_mid"], "bjd") for r in pred_rows], dtype=float)
+    ltt_pts = np.array([rg.parse_strict_float(r["ltt_bary_to_geo_s"], "ltt") for r in pred_rows], dtype=float)
+    bjd_curve = np.linspace(float(bjd_pts[0]) - 20.0, float(bjd_pts[-1]) + 20.0, 300)
+    ltt_curve = np.array(
+        [va.approx_earth_bary_ltt_seconds(float(jd), ra_deg, dec_deg) for jd in bjd_curve],
+        dtype=float,
+    )
+    ax.axhline(0.0, color="#666666", lw=0.9, ls="--")
+    ax.plot(bjd_curve - 2461000.0, ltt_curve, color="#1d3557", lw=1.7, label="Analytical Earth orbital LTT")
+    ax.scatter(bjd_pts - 2461000.0, ltt_pts, color="#c1121f", s=58, zorder=5, label="Archived bary-to-geo LTT (k = 21..26)")
+    for k, jd, ltt in zip(k_vals, bjd_pts, ltt_pts):
+        off = 26.0 if ltt >= 0.0 else -34.0
+        ax.text(jd - 2461000.0, ltt + off, f"k={k}\n{ltt:+.0f}s", ha="center", va="center", fontsize=7.2)
+    ax.set_xlabel("BJD_TDB - 2461000")
+    ax.set_ylabel("Barycentric-to-Geocentric LTT (seconds)")
+    ax.set_ylim(-385.0, 385.0)
+    ax.set_title("C. Geocentric LTT Correction (Next: 2027-01-10 03:14:51 UTC)", fontweight="bold")
+    ax.grid(alpha=0.25, ls=":")
+    ax.legend(loc="lower right", fontsize=7.6)
+
+    # Panel D: Consistent Dynamical Mass Check & S98 Validation Summary
+    ax = axes[1, 1]
+    dm = syn["consistent_dynamical_mass_check"]
+    mass_labels = [
+        "Gaia + Dual\n(M1=0.70)",
+        "Clean Check\n(M1=0.70)",
+        "Gaia M1\n(0.676)",
+        "Hewitt+26\n(Subjak)",
+    ]
+    m_med = np.array([
+        dm["gaia_plus_dual_transits_M1_0p70_msun"]["m2_mjup"],
+        dm["independent_clean_M1_0p70_msun"]["m2_mjup"],
+        dm["gaia_M1_0p676_msun"]["m2_mjup"],
+        dm["hewitt_carmichael_2026_cited_subjak"]["m2_mjup"],
+    ], dtype=float)
+    m_lo = np.array([
+        dm["gaia_plus_dual_transits_M1_0p70_msun"]["err_minus"],
+        dm["independent_clean_M1_0p70_msun"]["err_minus"],
+        dm["gaia_M1_0p676_msun"]["err_minus"],
+        dm["hewitt_carmichael_2026_cited_subjak"]["err_minus"],
+    ], dtype=float)
+    m_hi = np.array([
+        dm["gaia_plus_dual_transits_M1_0p70_msun"]["err_plus"],
+        dm["independent_clean_M1_0p70_msun"]["err_plus"],
+        dm["gaia_M1_0p676_msun"]["err_plus"],
+        dm["hewitt_carmichael_2026_cited_subjak"]["err_plus"],
+    ], dtype=float)
+    y_pos = np.arange(len(mass_labels))
+    ax.axvspan(77.0, 79.0, color="#f4a261", alpha=0.35, label="HBMM at [Fe/H]=-0.20 (77-79 M_Jup)")
+    ax.errorbar(m_med, y_pos, xerr=[m_lo, m_hi], fmt="o", ms=7.0, color="#1d3557", ecolor="#1d3557", elinewidth=1.6, capsize=4)
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels(mass_labels, fontsize=8.0)
+    ax.invert_yaxis()
+    ax.set_xlim(64.0, 90.0)
+    ax.set_xlabel("Companion Dynamical Mass m2 (M_Jup)")
+    ax.set_title("D. Consistent Mass Check & S98 Transit Validation", fontweight="bold")
+    ax.grid(axis="x", alpha=0.25, ls=":")
+    ax.legend(loc="lower right", fontsize=7.5)
+    s98 = syn["s98_transit_recovery"]
+    mbb = s98["moving_block_bootstrap"]
+    ax.text(
+        0.02, 0.04,
+        f"S98 depth = {s98['joint_depth_pct']['value']:.3f}%, T14 = {s98['joint_t14_h']['value']:.3f} h\n"
+        f"MBB: {mbb['exceedances']}/{mbb['n_draws_per_block_length']}, p < {mbb['one_sided_95pct_upper_bound_p']:.2e} (95% UB), Z_rms = {mbb['z_rms_sigma']:.2f} sigma\n"
+        f"Diff image peak SNR = {s98['diff_image_localization']['peak_snr']:.2f}, offset = {s98['diff_image_localization']['offset_from_gaia_wcs_px']:.3f} px",
+        transform=ax.transAxes, va="bottom", ha="left", fontsize=7.1,
+        bbox=dict(boxstyle="round,pad=0.28", fc="#f8f9fa", ec="#cccccc"),
+    )
+
     fig.suptitle(
-        "TIC 13344668 b (Gaia DR4 2954369296952014976 / Gaia-BDASOI-00953): "
-        "Unreported TESS S98 Transit & Unique N = 18 Ephemeris",
-        fontsize=12.3, fontweight="bold", y=0.968, color="#111111",
+        "TIC 13344668 b (Gaia DR4 2954369296952014976): Unreported TESS S98 Transit & Unique N = 18 Ephemeris",
+        x=0.06, y=0.965, ha="left", fontsize=12.6, fontweight="bold",
     )
-    fig.text(
-        0.5, 0.938,
-        "P = 141.45682 +/- 0.00017 d (1,260x vs Gaia DR4; 4,252x vs Subjak v1)  |  "
-        "Next Geocentric Transit: 2027-01-10 03:14:51 UTC (+/- 4.54 min)  |  "
-        "Consistent Check: m2 = 76.5-78.3 M_Jup",
-        ha="center", va="center", fontsize=9.4, color="#333333",
-    )
-
-    # Panel A: S5 vs S98 Transits
-    gs_a = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=outer[0, 0], height_ratios=[3.2, 1.0], hspace=0.06)
-    ax_a = fig.add_subplot(gs_a[0])
-    ax_ar = fig.add_subplot(gs_a[1], sharex=ax_a)
-
-    win_h = 5.5
-    s5p = df_s5[np.abs(df_s5["dt_hours"]) <= win_h].sort_values("dt_hours")
-    s98p = df_s98[np.abs(df_s98["dt_hours"]) <= win_h].sort_values("dt_hours")
-
-    bin_edges = np.arange(-win_h, win_h + 0.25, 0.25)
-    b_t, b_f, b_e, b_r = [], [], [], []
-    for i in range(len(bin_edges) - 1):
-        bm = (s98p["dt_hours"] >= bin_edges[i]) & (s98p["dt_hours"] < bin_edges[i + 1])
-        if np.sum(bm) >= 2:
-            w = 1.0 / (s98p.loc[bm, "flux_err"].values ** 2)
-            fbar = np.sum(w * s98p.loc[bm, "flux_pca_masked"].values) / np.sum(w)
-            mbar = np.sum(w * s98p.loc[bm, "model_ld"].values) / np.sum(w)
-            b_t.append(float(np.mean(s98p.loc[bm, "dt_hours"].values)))
-            b_f.append(float(fbar))
-            b_e.append(float(1.0 / math.sqrt(np.sum(w))))
-            b_r.append(float((fbar - mbar) * 1e3))
-
-    ax_a.scatter(s98p["dt_hours"], s98p["flux_pca_masked"], s=9, color="#E07A5F", alpha=0.25, zorder=1, label="S98 Sky-PCA (200 s raw)")
-    ax_a.errorbar(b_t, b_f, yerr=b_e, fmt="D", ms=4.5, color="#C1121F", ecolor="#C1121F", elinewidth=1.0, capsize=2, zorder=4, label="S98 Sky-PCA (15-min bins)")
-    ax_a.errorbar(s5p["dt_hours"], s5p["flux_norm"], yerr=s5p["flux_err"], fmt="o", ms=5.0, color="#1D3557", ecolor="#1D3557", elinewidth=1.0, capsize=2, zorder=3, label="S5 Raw FFI (1800 s)")
-    ax_a.plot(s98p["dt_hours"], s98p["model_ld"], color="#C1121F", lw=2.0, zorder=5, label="Shared Quad-LD Model (200 s)")
-    ax_a.plot(s5p["dt_hours"], s5p["model_ld"], color="#1D3557", lw=1.6, ls="--", zorder=5, label="Shared Quad-LD Model (1800 s)")
-
-    sim_tr = syn["photometry_and_transit"]["simultaneous_ld_transit_fit"]
-    ind_con = syn["photometry_and_transit"]["independent_transit_consistency"]
-    s98_ms = syn["photometry_and_transit"]["s98_transit_model_selection"]
-    txt_a = (
-        f"Rp/R* = {sim_tr['rp_rs']:.4f} +/- {sim_tr['rp_rs_err']:.4f}, b = {sim_tr['impact_parameter_b']:.2f}\n"
-        f"Depth = 2.37-2.41%, T14 = {sim_tr['t14_h']:.2f} +/- {sim_tr['t14_err_h']:.2f} h\n"
-        f"S5 vs S98: {ind_con['depth_difference_sigma']:.2f} sigma (depth), {ind_con['t14_difference_sigma']:.2f} sigma (T14)\n"
-        f"S98 vs Null: dBIC={s98_ms['delta_bic_transit_over_null']:.1f}, dlnZ={s98_ms['delta_ln_z_importance_sampling_gaia3sig']:.1f}"
-    )
-    ax_a.text(0.02, 0.04, txt_a, transform=ax_a.transAxes, fontsize=7.0,
-              va="bottom", ha="left", bbox=dict(boxstyle="round,pad=0.30", fc="#F8F9FA", ec="#CCCCCC", alpha=0.95))
-    ax_a.set_ylabel("Normalized Flux")
-    ax_a.set_ylim(0.956, 1.015)
-    ax_a.set_xlim(-win_h, win_h)
-    ax_a.set_title("A. Unified TESS S5 (1800 s) & S98 Sky-PCA (200 s) Transits", loc="left")
-    ax_a.legend(loc="lower right", frameon=True, framealpha=0.94, ncol=1, fontsize=7.0)
-    ax_a.grid(alpha=0.25, ls=":")
-    plt.setp(ax_a.get_xticklabels(), visible=False)
-
-    ax_ar.axhline(0.0, color="#444444", lw=0.9, ls="--")
-    ax_ar.errorbar(s5p["dt_hours"], s5p["residual"] * 1e3, yerr=s5p["flux_err"] * 1e3, fmt="o", ms=3.5, color="#1D3557", alpha=0.85, elinewidth=0.8)
-    ax_ar.errorbar(b_t, b_r, yerr=np.array(b_e) * 1e3, fmt="D", ms=3.5, color="#C1121F", alpha=0.9, elinewidth=0.8)
-    ax_ar.set_ylabel("Resid (ppt)")
-    ax_ar.set_xlabel("Time from Mid-Transit (hours)")
-    ax_ar.set_ylim(-11.5, 11.5)
-    ax_ar.grid(alpha=0.25, ls=":")
-
-    # Panel B: Diff Image + Global S98 Scan (with moving-block bootstrap!)
-    gs_b = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer[0, 1], width_ratios=[1.05, 1.45], wspace=0.46)
-    ax_b1 = fig.add_subplot(gs_b[0])
-    ax_b2 = fig.add_subplot(gs_b[1])
-
-    snr_img = diff_npz["img_diff_snr"]
-    tx, ty = float(diff_npz["tx"]), float(diff_npz["ty"])
-    cxd, cyd = float(diff_npz["cx_diff"]), float(diff_npz["cy_diff"])
-    cx0, cy0 = int(round(tx)), int(round(ty))
-    r_zoom = 5
-    sub_snr = snr_img[cy0 - r_zoom:cy0 + r_zoom + 1, cx0 - r_zoom:cx0 + r_zoom + 1]
-    ext = [cx0 - r_zoom - 0.5, cx0 + r_zoom + 0.5, cy0 - r_zoom - 0.5, cy0 + r_zoom + 0.5]
-    im = ax_b1.imshow(sub_snr, origin="lower", extent=ext, cmap="inferno", vmin=-2.0, vmax=max(12.5, float(sub_snr.max())))
-    ax_b1.plot(tx, ty, "+", color="#00F5D4", ms=11, mew=2.0, label="Gaia WCS")
-    ax_b1.plot(cxd, cyd, "o", mfc="none", mec="white", ms=9, mew=1.6, label="Diff Centroid")
-    cb = fig.colorbar(im, ax=ax_b1, fraction=0.046, pad=0.03)
-    cb.set_label("Out-Minus-In SNR", fontsize=8.0)
-    cb.ax.tick_params(labelsize=7.5)
-    diff_info = syn["photometry_and_transit"]["s98_diff_image_and_centroid"]
-    ax_b1.set_xlabel("Stamp Col (px)")
-    ax_b1.set_ylabel("Stamp Row (px)")
-    ax_b1.set_title("B1. S98 Diff Image", loc="left")
-    ax_b1.text(0.04, 0.96,
-               f"Peak SNR = {diff_info['global_25x25_peak_snr']:.1f}\n"
-               f"Offset = {diff_info['diff_minus_wcs_px']:.3f} px\n({diff_info['diff_minus_wcs_arcsec']:.1f} arcsec)",
-               transform=ax_b1.transAxes, fontsize=7.5, color="white", va="top", ha="left",
-               bbox=dict(boxstyle="round,pad=0.25", fc="black", ec="none", alpha=0.60))
-    ax_b1.legend(loc="lower left", fontsize=6.9, framealpha=0.80)
-
-    fap_info = syn["photometry_and_transit"]["s98_global_fap_and_comparisons"]
-    clean_mf = df_mf[df_mf["dist_to_gap_d"] > 0.15]
-    ax_b2.axvspan(3988.5, 4005.92, color="#A8DADC", alpha=0.25, label="Gaia DR4 3-sig window")
-    ax_b2.plot(clean_mf["btjd"], clean_mf["snr"], color="#264653", lw=0.85, alpha=0.88, label="Target Sky-PCA MF SNR")
-    ax_b2.scatter([fap_info["target_mf_btjd"]], [fap_info["target_mf_snr"]], color="#C1121F", s=55, zorder=5,
-                  label="S98 Transit (Z_rms = 9.42 sigma)")
-    ax_b2.axhline(fap_info["max_abs_comp_snr_at_Tc"], color="#E76F51", ls="--", lw=1.1,
-                  label=f"10 Comps max |SNR| at Tc ({fap_info['max_abs_comp_snr_at_Tc']:.2f})")
-    ax_b2.axhline(fap_info["max_positive_comp_snr_at_Tc"], color="#2A9D8F", ls=":", lw=1.1,
-                  label=f"10 Comps max +SNR at Tc ({fap_info['max_positive_comp_snr_at_Tc']:+.2f})")
-    ax_b2.set_xlabel("TESS Sector 98 Time (BTJD)")
-    ax_b2.set_ylabel("Matched-Filter SNR (3.2 h)")
-    ax_b2.set_ylim(-6.5, 18.2)
-    ax_b2.set_xlim(3987.5, 4047.0)
-    ax_b2.set_title("B2. Global S98 Scan vs 10 Comps", loc="left")
-    ax_b2.text(0.97, 0.96,
-               "Moving-block bootstrap:\n0/40,000, p < 7.49e-5 (95% UB)\nZ_rms = 9.42 sigma",
-               transform=ax_b2.transAxes, fontsize=7.2, va="top", ha="right",
-               bbox=dict(boxstyle="round,pad=0.3", fc="#F8F9FA", ec="#CCCCCC", alpha=0.95))
-    ax_b2.legend(loc="lower right", fontsize=6.7, framealpha=0.90)
-    ax_b2.grid(alpha=0.25, ls=":")
-
-    # Panel C: Gaia DR4 Reflex Orbit + 102 FoV AL + Gaia RVS
-    gs_c = gridspec.GridSpecFromSubplotSpec(2, 1, subplot_spec=outer[1, 0], height_ratios=[1.15, 1.0], hspace=0.38)
-    gs_c1 = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=gs_c[0], width_ratios=[1.05, 1.15], wspace=0.28)
-    ax_c1a = fig.add_subplot(gs_c1[0])
-    ax_c1b = fig.add_subplot(gs_c1[1])
-    ax_c2 = fig.add_subplot(gs_c[1])
-
-    map1 = syn["joint_mcmc_and_dynamics"]["models"]["model1_gaia_transits_subjakM1"]["map_solution"]
-    phi_orb = np.linspace(0, 1, 300)
-    E_orb = solve_kepler(2.0 * np.pi * phi_orb, map1["e"])
-    X_o = np.cos(E_orb) - map1["e"]
-    Y_o = math.sqrt(1.0 - map1["e"] ** 2) * np.sin(E_orb)
-    dra_map = map1["B_ti"] * X_o + map1["G_ti"] * Y_o
-    ddec_map = map1["A_ti"] * X_o + map1["F_ti"] * Y_o
-
-    rng_p = np.random.default_rng(7)
-    idx_draws = rng_p.choice(len(s_m1["a0_mas"]), size=35, replace=False)
-    for idr in idx_draws:
-        Ed = solve_kepler(2.0 * np.pi * phi_orb, float(s_m1["e"][idr]))
-        Xd = np.cos(Ed) - float(s_m1["e"][idr])
-        Yd = math.sqrt(1.0 - float(s_m1["e"][idr]) ** 2) * np.sin(Ed)
-        dra_d = float(s_m1["B_ti"][idr]) * Xd + float(s_m1["G_ti"][idr]) * Yd
-        ddec_d = float(s_m1["A_ti"][idr]) * Xd + float(s_m1["F_ti"][idr]) * Yd
-        ax_c1a.plot(dra_d, ddec_d, color="#457B9D", lw=0.5, alpha=0.22)
-    ax_c1a.plot(dra_map, ddec_map, color="#1D3557", lw=2.0, label="Model 1 Reflex Orbit")
-    ax_c1a.plot(0, 0, "+", color="#333333", ms=7, mew=1.2)
-    ax_c1a.scatter([dra_map[0]], [ddec_map[0]], color="#E76F51", s=35, zorder=5, label="Periastron")
-    ax_c1a.invert_xaxis()
-    ax_c1a.set_xlabel("dRA* (mas)")
-    ax_c1a.set_ylabel("dDec (mas)")
-    ax_c1a.set_title("C1. Gaia DR4 Reflex Orbit", loc="left")
-    ax_c1a.set_aspect("equal", adjustable="datalim")
-    ax_c1a.legend(loc="lower left", fontsize=6.9, framealpha=0.88)
-    ax_c1a.grid(alpha=0.25, ls=":")
-
-    ast_ev = syn["joint_mcmc_and_dynamics"]["astrometric_model_selection"]
-    ax_c1b.errorbar(df_ast["orb_model_al_mas"], df_ast["w_obs_minus_5param_mas"], yerr=df_ast["sigma_al_mas"],
-                    fmt="o", ms=3.2, color="#1D3557", ecolor="#8D99AE", alpha=0.80, elinewidth=0.7)
-    lim_al = 0.36
-    ax_c1b.plot([-lim_al, lim_al], [-lim_al, lim_al], color="#C1121F", lw=1.4, ls="--", label="1:1 Model")
-    ax_c1b.set_xlim(-lim_al, lim_al)
-    ax_c1b.set_ylim(-lim_al, lim_al)
-    ax_c1b.set_xlabel("Model AL Signal (mas)")
-    ax_c1b.set_ylabel("Observed AL - 5p (mas)")
-    ax_c1b.set_title("C2. 102 FoV AL Fit", loc="left")
-    ax_c1b.text(0.04, 0.95,
-                f"dBIC = {ast_ev['delta_bic_orbit_over_5param']:.1f}\n"
-                f"dlnZ(IS) = {ast_ev['delta_ln_z_importance_sampling']:.1f}\n"
-                f"a0 = {m1_post['a0_mas']['median']:.3f} mas",
-                transform=ax_c1b.transAxes, fontsize=7.3, va="top", ha="left",
-                bbox=dict(boxstyle="round,pad=0.28", fc="#F8F9FA", ec="#CCCCCC", alpha=0.92))
-    ax_c1b.grid(alpha=0.25, ls=":")
-
-    rvs_chk = syn["joint_mcmc_and_dynamics"]["gaia_rvs_consistent_check"]
-    r_j = rvs_chk["consistent_joint_fit"]
-    K_pred = rvs_chk["K_pred_joint_kms"]
-    om_rad = math.radians(r_j["omega_deg"])
-    phi_g = np.linspace(0.0, 1.0, 400)
-    nu_g = true_anomaly_from_M(2.0 * np.pi * phi_g, r_j["e"])
-    shape_g = np.cos(nu_g + om_rad) + r_j["e"] * math.cos(om_rad)
-    W_rv = 1.0 / (df_rvs["rv_err_kms"].values ** 2)
-    gam_pred = float(np.sum(W_rv * (df_rvs["rv_kms"].values - K_pred * df_rvs["shape_joint"].values)) / np.sum(W_rv))
-    rv_pred_curve = gam_pred + K_pred * shape_g
-    rv_fit_curve = r_j["gamma_kms"] + r_j["K_kms"] * shape_g
-    rv_feros_lo = gam_pred + (4.8 - 1.9) * shape_g
-    rv_feros_hi = gam_pred + (4.8 + 2.5) * shape_g
-
-    ax_c2.fill_between(phi_g, np.minimum(rv_feros_lo, rv_feros_hi), np.maximum(rv_feros_lo, rv_feros_hi),
-                       color="#2A9D8F", alpha=0.18, label="Subjak+2026 v1 FEROS 1-sig K")
-    ax_c2.errorbar(df_rvs["phase_from_tp"], df_rvs["rv_kms"], yerr=df_rvs["rv_err_kms"],
-                   fmt="o", ms=3.5, color="#444444", ecolor="#999999", alpha=0.80, elinewidth=0.8, label=f"Gaia DR4 RVS (N={rvs_chk['n_valid_rvs_epochs']})")
-    ax_c2.plot(phi_g, rv_pred_curve, color="#1D3557", lw=2.0, label=f"Joint Dark Pred (K={K_pred:.2f} km/s)")
-    ax_c2.plot(phi_g, rv_fit_curve, color="#C1121F", lw=1.6, ls="--",
-               label=f"RVS Fit at e={r_j['e']:.2f} (K={r_j['K_kms']:.2f}+/-{r_j['K_err_inflated_kms']:.2f})")
-    ax_c2.set_xlabel("Orbital Phase from Periastron")
-    ax_c2.set_ylabel("RV (km/s)")
-    ax_c2.set_xlim(0.0, 1.0)
-    ax_c2.set_ylim(-17.5, 16.5)
-    ax_c2.set_title("C3. Consistent Gaia DR4 Epoch RVs vs Joint Prediction & FEROS K", loc="left")
-    ax_c2.legend(loc="lower right", fontsize=6.7, ncol=2, framealpha=0.92)
-    ax_c2.grid(alpha=0.25, ls=":")
-
-    # Panel D: Joint MCMC Posterior (Consistent Mass Check) + Period Collapse Inset
-    ax_d = fig.add_subplot(outer[1, 1])
-    ax_d.axvspan(77.0, 79.0, color="#F4A261", alpha=0.30, zorder=0, label="HBMM at [Fe/H]=-0.20 (77-79 M_Jup)")
-    ax_d.axvline(78.0, color="#E76F51", lw=1.3, ls=":", zorder=1)
-    # Place Brown Dwarf / VLMS labels cleanly to the right of the summary box (zero overlap!)
-    ax_d.text(76.5, 0.916, "BD", ha="right", va="top", fontsize=7.6, color="#8A4B08", fontweight="bold")
-    ax_d.text(79.5, 0.916, "VLMS", ha="left", va="top", fontsize=7.6, color="#8A4B08", fontweight="bold")
-
-    plot_2d_contours(ax_d, s_ast["m2_mjup"], s_ast["e"], color="#6C757D", label="Astrometry Only (a0-e ridge)", filled=False, linestyle="--", lw=1.4)
-    plot_2d_contours(ax_d, s_m1["m2_mjup"], s_m1["e"], color="#1D3557", label="Model 1: Gaia + Dual Transits (no FEROS)", filled=True, linestyle="-", lw=1.8)
-    plot_2d_contours(ax_d, s_m2["m2_mjup"], s_m2["e"], color="#C1121F", label="Model 2: + Subjak v1 FEROS Prior", filled=False, linestyle="-", lw=1.7)
-
-    e_sweep = syn["joint_mcmc_and_dynamics"]["a0_shift_diagnosis"]["e_sweep_astrometry_only"]
-    ax_d.plot([r["m2_mjup"] for r in e_sweep], [r["e"] for r in e_sweep], color="#495057", lw=1.2, ls="-.", alpha=0.75, label="Astrometric a0(e) profile ridge")
-    vf_cat = syn["joint_mcmc_and_dynamics"]["verifier_frozen_results"]["gaia_dr4_catalog"]
-    ax_d.scatter([vf_cat["m2_mjup"]], [vf_cat["eccentricity"]], marker="D", s=55, color="#2A9D8F", edgecolor="black", zorder=6,
-                 label=f"Gaia DR4 Catalog (e={vf_cat['eccentricity']:.3f}, a0=0.222 mas)")
-
-    ax_d.set_xlabel("Companion Dynamical Mass m2 (M_Jup)")
-    ax_d.set_ylabel("Orbital Eccentricity e")
-    ax_d.set_xlim(57.0, 96.5)
-    ax_d.set_ylim(0.41, 0.935)
-    ax_d.set_title("D. Consistent Joint Posterior (m2, e) & Period Precision Collapse", loc="left")
-    ax_d.legend(loc="lower right", fontsize=6.6, framealpha=0.94)
-    ax_d.grid(alpha=0.25, ls=":")
-
-    h1 = syn["hbmm_and_mass_radius"]["model1_subjakM1"]
-    h1b = syn["hbmm_and_mass_radius"]["model1b_gaiaM1"]
-    txt_hbmm = (
-        f"M1 (0.70): {h1['m2_mjup']['median']:.1f}+{h1['m2_mjup']['err_plus']:.1f}/-{h1['m2_mjup']['err_minus']:.1f} M_J | P<80={h1['hbmm_probabilities']['P_lt_80_MJup']*100:.0f}%\n"
-        f"M1b (Gaia): {h1b['m2_mjup']['median']:.1f}+{h1b['m2_mjup']['err_plus']:.1f}/-{h1b['m2_mjup']['err_minus']:.1f} M_J | P<80={h1b['hbmm_probabilities']['P_lt_80_MJup']*100:.0f}%\n"
-        f"Hewitt+26: 75.7+5.4/-5.0 M_J (consistent)\n"
-        f"R2={h1['r2_rjup_eq']['median']:.3f}+/-{0.5*(h1['r2_rjup_eq']['err_plus']+h1['r2_rjup_eq']['err_minus']):.3f} R_J, rho2={h1['rho2_g_cm3']['median']:.0f} g/cm3"
-    )
-    ax_d.text(0.018, 0.975, txt_hbmm, transform=ax_d.transAxes, fontsize=6.1, va="top", ha="left",
-              bbox=dict(boxstyle="round,pad=0.26", fc="#F8F9FA", ec="#CCCCCC", alpha=0.95))
-
-    # Inset raised cleanly above bottom spine so sigma(P) x-label has breathing room
-    ax_ins = ax_d.inset_axes([0.145, 0.115, 0.33, 0.175])
-    ep_ref = syn["joint_mcmc_and_dynamics"]["ephemeris_refinement"]
-    err_sub = 0.5 * (ep_ref["subjak_period_d"][1] + ep_ref["subjak_period_d"][2])
-    err_gaia = ep_ref["gaia_dr4_period_d"][1]
-    err_this = 0.000167
-    vals_p = [err_sub, err_gaia, err_this]
-    lbls_p = ["Subjak v1", "Gaia DR4", "This Work"]
-    cols_p = ["#8D99AE", "#2A9D8F", "#C1121F"]
-    ax_ins.barh(range(3), vals_p, color=cols_p, height=0.56)
-    ax_ins.set_xscale("log")
-    ax_ins.set_yticks(range(3))
-    ax_ins.set_yticklabels(lbls_p, fontsize=6.4)
-    ax_ins.invert_yaxis()
-    ax_ins.set_xlabel("sigma(P) [days]", fontsize=6.4, labelpad=1.5)
-    ax_ins.set_title("1,260x (DR4) / 4,252x (v1) Gain", fontsize=6.7, fontweight="bold", pad=4.0,
-                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.92, pad=1.2))
-    ax_ins.set_xlim(4e-5, 25.0)
-    ax_ins.tick_params(axis="x", labelsize=6.0)
-    ax_ins.grid(axis="x", alpha=0.25, ls=":")
-    for i, v in enumerate(vals_p):
-        ax_ins.text(v * 1.35, i, f"{v:.4g} d", va="center", ha="left", fontsize=6.0, fontweight="bold")
-    ax_ins.set_facecolor("#FFFFFF")
-
-    fig.savefig(out_path, dpi=135)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=135)
     plt.close(fig)
-    sz = optimize_png_under_limit(out_path, max_bytes=148000)
-    print(f"Generated {out_path.name}: {sz:,} bytes ({sz/1024:.1f} KB)")
+    return _optimize_png_bytes(buf.getvalue(), max_bytes=MAX_PNG_BYTES)
 
 
-def main():
-    ap = argparse.ArgumentParser(description="Generate optimized synthesis figures (<= 150 KB).")
-    ap.add_argument("--toi-dir", type=Path, required=True, help="Read-only TOI-5013 reduced archive directory.")
-    ap.add_argument("--tic-dir", type=Path, required=True, help="Read-only TIC 13344668 b reduced archive directory.")
-    ap.add_argument("--out-dir", type=Path, default=Path(__file__).resolve().parent, help="Output directory for PNGs.")
-    args = ap.parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    build_fig1_toi5013(args.toi_dir, args.out_dir / "fig1_toi5013_triple_synthesis.png")
-    build_fig2_tic13344668(args.tic_dir, args.out_dir / "fig2_tic13344668_bd_synthesis.png")
+def _render_figure_by_key(fig_key: str, bytes_cache: dict[str, bytes]) -> bytes:
+    sel = rg.require_str(fig_key, "fig_key", non_empty=True)
+    if sel == "fig1":
+        return _render_fig1_bytes(bytes_cache)
+    if sel == "fig2":
+        return _render_fig2_bytes(bytes_cache)
+    raise ValueError(f"Unknown figure key: {sel!r}")
+
+
+def _build_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    rg.require_bytes(chunk_type, "chunk_type", min_len=4, max_len=4)
+    rg.require_bytes(data, "data")
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _build_test_png(
+    width: int,
+    height: int,
+    bit_depth: int,
+    color_type: int,
+    scanlines: bytes,
+    *,
+    interlace: int = 0,
+    plte: bytes | None = None,
+    extra_before_plte: tuple[tuple[bytes, bytes], ...] = (),
+    extra_after_plte: tuple[tuple[bytes, bytes], ...] = (),
+    extra_after_idat: tuple[tuple[bytes, bytes], ...] = (),
+    idat_override: bytes | None = None,
+) -> bytes:
+    rg.require_int(width, "width", min_value=1, max_value=4096)
+    rg.require_int(height, "height", min_value=1, max_value=4096)
+    rg.require_int(bit_depth, "bit_depth", min_value=1, max_value=16)
+    rg.require_int(color_type, "color_type", min_value=0, max_value=6)
+    rg.require_bytes(scanlines, "scanlines", min_len=1)
+    rg.require_int(interlace, "interlace", min_value=0, max_value=1)
+    if plte is not None:
+        rg.require_bytes(plte, "plte", min_len=1)
+    if idat_override is not None:
+        rg.require_bytes(idat_override, "idat_override", min_len=1)
+    for label, seq in (
+        ("extra_before_plte", extra_before_plte),
+        ("extra_after_plte", extra_after_plte),
+        ("extra_after_idat", extra_after_idat),
+    ):
+        rg.require_exact_sequence(seq, label, container_types=(tuple,))
+        for idx, item in enumerate(seq):
+            rg.require_exact_sequence(item, f"{label}[{idx}]", container_types=(tuple,), min_len=2, max_len=2)
+            rg.require_bytes(item[0], f"{label}[{idx}][0]", min_len=4, max_len=4)
+            rg.require_bytes(item[1], f"{label}[{idx}][1]")
+
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, interlace)
+    parts = [rg.PNG_SIGNATURE, _build_chunk(b"IHDR", ihdr)]
+    for ct, cd in extra_before_plte:
+        parts.append(_build_chunk(ct, cd))
+    if plte is not None:
+        parts.append(_build_chunk(b"PLTE", plte))
+    for ct, cd in extra_after_plte:
+        parts.append(_build_chunk(ct, cd))
+    idat_payload = idat_override if idat_override is not None else zlib.compress(scanlines)
+    parts.append(_build_chunk(b"IDAT", idat_payload))
+    for ct, cd in extra_after_idat:
+        parts.append(_build_chunk(ct, cd))
+    parts.append(_build_chunk(b"IEND", b""))
+    return b"".join(parts)
+
+
+def _make_icc_profile(
+    *,
+    color_space: bytes = b"RGB ",
+    pcs: bytes = b"XYZ ",
+    signature: bytes = b"acsp",
+    tag_offset: int | None = None,
+    tag_size: int = 12,
+    declare_size_delta: int = 0,
+) -> bytes:
+    rg.require_bytes(color_space, "color_space", min_len=4, max_len=4)
+    rg.require_bytes(pcs, "pcs", min_len=4, max_len=4)
+    rg.require_bytes(signature, "signature", min_len=4, max_len=4)
+    rg.require_int(tag_size, "tag_size", min_value=0, max_value=1024)
+    rg.require_int(declare_size_delta, "declare_size_delta")
+    if tag_offset is not None:
+        rg.require_int(tag_offset, "tag_offset", min_value=0, max_value=4096)
+
+    tag_count = 1
+    table_end = 132 + 12 * tag_count  # 144 (4-byte aligned)
+    actual_offset = table_end if tag_offset is None else tag_offset
+    payload_len = max(tag_size, 12)
+    total_len = max(table_end + payload_len, actual_offset + tag_size)
+    if total_len % 4 != 0:
+        total_len += 4 - (total_len % 4)
+
+    buf = bytearray(total_len)
+    struct.pack_into(">I", buf, 0, total_len + declare_size_delta)
+    buf[16:20] = color_space
+    buf[20:24] = pcs
+    buf[36:40] = signature
+    struct.pack_into(">I", buf, 128, tag_count)
+    buf[132:136] = b"desc"
+    struct.pack_into(">II", buf, 136, actual_offset, tag_size)
+    return bytes(buf)
+
+
+def _selftest_png_validation() -> None:
+    """Exhaustive W3C PNG 3rd Edition validation self-tests."""
+    plte_3 = bytes([0, 0, 0, 255, 0, 0, 0, 255, 0])
+    plte_2 = bytes([0, 0, 0, 255, 255, 255])
+    plte_1 = bytes([10, 20, 30])
+
+    # Valid indexed PNGs across bit depths 1, 2, 4, 8 and filters 0..4
+    for bd, scan, pal in (
+        (1, b"\x00\x80", plte_2),      # 2 px: 1, 0 (< 2)
+        (2, b"\x00\x90", plte_3),      # 2 px: 2, 1 (< 3)
+        (4, b"\x00\x21", plte_3),      # 2 px: 2, 1 (< 3)
+        (8, b"\x00\x00\x02", plte_3),  # 2 px: 0, 2 (< 3)
+    ):
+        png = _build_test_png(2, 1, bd, 3, scan, plte=pal)
+        rg.validate_png_bytes(png, name=f"valid_idx_bd{bd}")
+
+    # Valid Sub/Up/Avg/Paeth filtered indexed PNG (2x2, bd=8, palette_entries=3)
+    # Row 0 (filter 1 Sub): raw=[1, 1] -> recon=[1, 2] (< 3)
+    # Row 1 (filter 2 Up):  raw=[1, 0] -> recon=[2, 2] (< 3)
+    filt_good = _build_test_png(2, 2, 8, 3, b"\x01\x01\x01\x02\x01\x00", plte=plte_3)
+    rg.validate_png_bytes(filt_good, name="valid_filt_idx")
+
+    # Out-of-range decoded indexed pixel AFTER Sub unfiltering (raw=[1, 2] -> recon=[1, 3] >= 3)
+    filt_bad = _build_test_png(2, 2, 8, 3, b"\x01\x01\x02\x00\x00\x00", plte=plte_3)
+    rg.expect_error(ValueError, rg.validate_png_bytes, filt_bad, name="bad_filt_idx_sub")
+
+    # Out-of-range indexed pixel across bit depths 1, 2, 4, 8
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(2, 1, 1, 3, b"\x00\x80", plte=plte_1),  # pixel 0 is 1 >= 1
+        name="bad_idx_bd1",
+    )
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(2, 1, 2, 3, b"\x00\xd0", plte=plte_3),  # pixel 0 is 3 >= 3
+        name="bad_idx_bd2",
+    )
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(2, 1, 4, 3, b"\x00\x23", plte=plte_3),  # pixel 1 is 3 >= 3
+        name="bad_idx_bd4",
+    )
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(2, 1, 8, 3, b"\x00\x00\x03", plte=plte_3),  # pixel 1 is 3 >= 3
+        name="bad_idx_bd8",
+    )
+
+    # Adam7 interlaced indexed PNG (3x3, bd=8, palette_entries=3)
+    # Passes with pixels for 3x3:
+    # P1 (0,0,8,8): 1x1 -> 2 bytes; P4 (2,0,4,4): 1x1 -> 2 bytes;
+    # P5 (0,2,2,4): 2x1 -> 3 bytes; P6 (1,0,2,2): 1x2 -> 4 bytes;
+    # P7 (0,1,1,2): 3x1 -> 4 bytes (total 15 bytes)
+    adam7_good_raw = (
+        b"\x00\x01"
+        + b"\x00\x02"
+        + b"\x00\x00\x02"
+        + b"\x00\x01\x00\x02"
+        + b"\x00\x00\x01\x02"
+    )
+    adam7_good = _build_test_png(3, 3, 8, 3, adam7_good_raw, interlace=1, plte=plte_3)
+    rg.validate_png_bytes(adam7_good, name="valid_adam7")
+
+    adam7_bad_raw = (
+        b"\x00\x01"
+        + b"\x00\x02"
+        + b"\x00\x00\x02"
+        + b"\x00\x01\x00\x02"
+        + b"\x00\x00\x01\x03"  # out-of-range pixel index 3 in pass 7!
+    )
+    adam7_bad = _build_test_png(3, 3, 8, 3, adam7_bad_raw, interlace=1, plte=plte_3)
+    rg.expect_error(ValueError, rg.validate_png_bytes, adam7_bad, name="bad_adam7_idx")
+
+    # Signature, CRC32, trailing bytes, unknown critical chunk
+    rg.expect_error(ValueError, rg.validate_png_bytes, b"X" + filt_good[1:], name="bad_sig")
+    corrupt_crc = filt_good[:-1] + bytes([filt_good[-1] ^ 0xFF])
+    rg.expect_error(ValueError, rg.validate_png_bytes, corrupt_crc, name="bad_crc")
+    rg.expect_error(ValueError, rg.validate_png_bytes, filt_good + b"\x00", name="trailing")
+    unk_crit = _build_test_png(1, 1, 8, 2, b"\x00\x00\x00\x00", extra_before_plte=((b"ABCD", b""),))
+    rg.expect_error(ValueError, rg.validate_png_bytes, unk_crit, name="unknown_critical")
+
+    # PLTE before tRNS / bKGD / hIST for ALL color types (including color_type=2 RGB!)
+    rgb_scan = b"\x00\x01\x02\x03"
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(
+            1, 1, 8, 2, rgb_scan,
+            plte=plte_3,
+            extra_before_plte=((b"bKGD", struct.pack(">3H", 1, 2, 3)),),
+        ),
+        name="rgb_bkgd_before_plte",
+    )
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(
+            1, 1, 8, 2, rgb_scan,
+            plte=plte_3,
+            extra_before_plte=((b"tRNS", struct.pack(">3H", 1, 2, 3)),),
+        ),
+        name="rgb_trns_before_plte",
+    )
+    rg.expect_error(
+        ValueError,
+        rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 6, b"\x00\x01\x02\x03\x04", extra_after_plte=((b"tRNS", b"\x00"),)),
+        name="rgba_trns_forbidden",
+    )
+
+    # Ancillary chunks: gAMA, sRGB, cHRM, cICP, iCCP, sBIT, pHYs, bKGD, hIST, tIME
+    good_anc = _build_test_png(
+        1, 1, 8, 3, b"\x00\x01",
+        plte=plte_3,
+        extra_before_plte=(
+            (b"gAMA", struct.pack(">I", 45455)),
+            (b"sRGB", b"\x00"),
+            (b"cHRM", struct.pack(">8I", 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000)),
+            (b"cICP", bytes([1, 13, 0, 1])),
+            (b"sBIT", bytes([8, 8, 8])),
+        ),
+        extra_after_plte=(
+            (b"tRNS", bytes([255, 128])),
+            (b"bKGD", bytes([2])),
+            (b"hIST", struct.pack(">3H", 10, 20, 30)),
+            (b"pHYs", struct.pack(">IIB", 2835, 2835, 1)),
+        ),
+        extra_after_idat=(
+            (b"tIME", struct.pack(">HBBBBB", 2026, 12, 31, 6, 54, 20)),
+        ),
+    )
+    rg.validate_png_bytes(good_anc, name="good_ancillary")
+
+    # Bad gAMA (0), sRGB (>3), cHRM (>2^31-1), cICP (matrix!=0 / range=2), pHYs (unit=2), hIST len, tIME
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"gAMA", struct.pack(">I", 0)),)),
+        name="bad_gama_zero",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"sRGB", b"\x04"),)),
+        name="bad_srgb",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"cHRM", struct.pack(">8I", 0x80000000, 1, 1, 1, 1, 1, 1, 1)),)),
+        name="bad_chrm",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"cICP", bytes([1, 13, 1, 1])),)),
+        name="bad_cicp_matrix",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"cICP", bytes([1, 13, 0, 2])),)),
+        name="bad_cicp_range",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_after_plte=((b"pHYs", struct.pack(">IIB", 100, 100, 2)),)),
+        name="bad_phys_unit",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 3, b"\x00\x00", plte=plte_3, extra_after_plte=((b"hIST", struct.pack(">2H", 1, 2)),)),
+        name="bad_hist_len",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_after_idat=((b"tIME", struct.pack(">HBBBBB", 2026, 2, 30, 0, 0, 0)),)),
+        name="bad_time_feb30",
+    )
+
+    # iCCP valid + negative tests (sRGB mutual exclusion, color space mismatch, PCS, alignment, tag size, size header)
+    good_rgb_icc = _make_icc_profile(color_space=b"RGB ", pcs=b"XYZ ")
+    iccp_rgb_chunk = b"sRGB_profile\x00\x00" + zlib.compress(good_rgb_icc)
+    rg.validate_png_bytes(
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"iCCP", iccp_rgb_chunk),)),
+        name="good_iccp_rgb",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"sRGB", b"\x00"), (b"iCCP", iccp_rgb_chunk))),
+        name="srgb_iccp_mutex",
+    )
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 0, b"\x00\x00", extra_before_plte=((b"iCCP", iccp_rgb_chunk),)),
+        name="iccp_gray_mismatch",
+    )
+    bad_icc_align = b"p\x00\x00" + zlib.compress(_make_icc_profile(tag_offset=146))
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"iCCP", bad_icc_align),)),
+        name="iccp_bad_align",
+    )
+    bad_icc_tsize = b"p\x00\x00" + zlib.compress(_make_icc_profile(tag_size=4))
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"iCCP", bad_icc_tsize),)),
+        name="iccp_bad_tag_size",
+    )
+    bad_icc_hdr = b"p\x00\x00" + zlib.compress(_make_icc_profile(declare_size_delta=4))
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"iCCP", bad_icc_hdr),)),
+        name="iccp_bad_size_header",
+    )
+    bad_icc_pcs = b"p\x00\x00" + zlib.compress(_make_icc_profile(pcs=b"CMYK"))
+    rg.expect_error(
+        ValueError, rg.validate_png_bytes,
+        _build_test_png(1, 1, 8, 2, rgb_scan, extra_before_plte=((b"iCCP", bad_icc_pcs),)),
+        name="iccp_bad_pcs",
+    )
+
+
+def _selftest_atomic_publish_and_containment() -> None:
+    """Self-test APFS inode containment, spelling-only aliases, and atomic rollback/cleanup faults."""
+    plte_2 = bytes([0, 0, 0, 255, 255, 255])
+    png_v1 = _build_test_png(2, 1, 8, 3, b"\x00\x00\x01", plte=plte_2)
+    png_v2 = _build_test_png(2, 1, 8, 3, b"\x00\x01\x00", plte=plte_2)
+    png_other = _build_test_png(2, 1, 8, 3, b"\x00\x01\x01", plte=plte_2)
+
+    # 1. APFS inode containment checks against real repo
+    rg.expect_error(
+        ValueError, _plan_output_targets, ROOT,
+        figure_arg="fig1", output_dir_arg=None, output_path_arg=str(ROOT / "README.md"),
+    )
+    rg.expect_error(
+        ValueError, _plan_output_targets, ROOT,
+        figure_arg="fig1", output_dir_arg=None, output_path_arg=str(ROOT / "figures" / "extra.png"),
+    )
+    rg.expect_error(
+        ValueError, _plan_output_targets, ROOT,
+        figure_arg="all", output_dir_arg=str(ROOT / "verification"), output_path_arg=None,
+    )
+    rg.expect_error(
+        ValueError, _plan_output_targets, ROOT,
+        figure_arg="fig1", output_dir_arg=None,
+        output_path_arg=str(ROOT / "figures" / "FIG1_TOI5013_TRIPLE_SYNTHESIS.PNG"),
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        real_td = rg.resolve_safe_posix_path(td)
+
+        # External hardlink to canonical PNG must be rejected (when on same filesystem)
+        hl_path = real_td / "hl_fig1.png"
+        try:
+            os.link(str(ROOT / "figures" / rg.CANONICAL_FIGURES["fig1"]), str(hl_path))
+            same_fs = True
+        except OSError:
+            same_fs = False
+        if same_fs:
+            rg.expect_error(
+                ValueError, _plan_output_targets, ROOT,
+                figure_arg="fig1", output_dir_arg=None, output_path_arg=str(hl_path),
+            )
+            os.unlink(str(hl_path))
+
+        # 2. Spelling-only alias matching preserves unrelated hardlink retain.txt
+        sub_a = real_td / "pub_retain"
+        os.mkdir(sub_a)
+        orig_a = sub_a / "fig1.png"
+        retain_a = sub_a / "retain.txt"
+        orig_a.write_bytes(png_v1)
+        os.link(str(orig_a), str(retain_a))
+        _publish_figures_atomically(str(sub_a), (("fig1.png", png_v2),))
+        _require_condition(orig_a.read_bytes() == png_v2, "fig1.png not updated")
+        _require_condition(retain_a.exists() and retain_a.read_bytes() == png_v1, "retain.txt was not preserved")
+        _require_condition(sorted(os.listdir(sub_a)) == ["fig1.png", "retain.txt"], "leftover temp/backup files")
+
+        # 3. Fault injection: commit _fsync_dir_fd EIO triggers full rollback; EINVAL is tolerated
+        sub_b = real_td / "pub_fsync_fault"
+        os.mkdir(sub_b)
+        (sub_b / "fig1.png").write_bytes(png_v1)
+        real_fsync = os.fsync
+        real_replace = os.replace
+        real_link = os.link
+        real_unlink = os.unlink
+
+        # 3a. Unsupported errno (ENOTSUP) on dir_fd fsync succeeds
+        def _fsync_enotsup(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.ENOTSUP, "not supported")
+            real_fsync(fd)
+
+        os.fsync = _fsync_enotsup  # type: ignore[assignment]
+        try:
+            _publish_figures_atomically(str(sub_b), (("fig1.png", png_v2),))
+        finally:
+            os.fsync = real_fsync  # type: ignore[assignment]
+        _require_condition((sub_b / "fig1.png").read_bytes() == png_v2, "ENOTSUP dir fsync should succeed")
+
+        # 3b. EIO on commit dir_fd fsync triggers rollback (and restores original fig1.png)
+        (sub_b / "fig1.png").write_bytes(png_v1)
+        dir_fsync_calls = [0]
+
+        def _fsync_eio_commit_only(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                dir_fsync_calls[0] += 1
+                if dir_fsync_calls[0] == 1:
+                    raise OSError(errno.EIO, "injected commit dir fsync EIO")
+            real_fsync(fd)
+
+        os.fsync = _fsync_eio_commit_only  # type: ignore[assignment]
+        try:
+            rg.expect_error(
+                OSError, _publish_figures_atomically, str(sub_b), (("fig1.png", png_v2),)
+            )
+        finally:
+            os.fsync = real_fsync  # type: ignore[assignment]
+        _require_condition((sub_b / "fig1.png").read_bytes() == png_v1, "EIO commit fsync did not rollback")
+        _require_condition(os.listdir(sub_b) == ["fig1.png"], "leftover files after EIO rollback")
+
+        # 4. Persistent os.replace fault during rollback -> link/unlink fallback restores original
+        sub_c = real_td / "pub_replace_fallback"
+        os.mkdir(sub_c)
+        (sub_c / "fig1.png").write_bytes(png_v1)
+        (sub_c / "fig2.png").write_bytes(png_other)
+        replace_calls = [0]
+
+        def _replace_fail_second_and_rollback(src: str, dst: str, **kw: object) -> None:
+            replace_calls[0] += 1
+            if replace_calls[0] >= 2:
+                raise OSError(errno.EIO, "persistent replace fault")
+            real_replace(src, dst, **kw)  # type: ignore[arg-type]
+
+        os.replace = _replace_fail_second_and_rollback  # type: ignore[assignment]
+        try:
+            rg.expect_error(
+                OSError,
+                _publish_figures_atomically,
+                str(sub_c),
+                (("fig1.png", png_v2), ("fig2.png", png_v2)),
+            )
+        finally:
+            os.replace = real_replace  # type: ignore[assignment]
+        _require_condition((sub_c / "fig1.png").read_bytes() == png_v1, "link/unlink fallback did not restore fig1")
+        _require_condition((sub_c / "fig2.png").read_bytes() == png_other, "fig2 altered unexpectedly")
+        _require_condition(sorted(os.listdir(sub_c)) == ["fig1.png", "fig2.png"], "leftover files after fallback restore")
+
+        # 5. Persistent os.replace AND os.link failure during rollback + rollback dir fsync error:
+        #    MUST retain failed-restore backup on disk, report its path + fsync error chained from orig_exc!
+        sub_d = real_td / "pub_retain_failed_backup"
+        os.mkdir(sub_d)
+        (sub_d / "fig1.png").write_bytes(png_v1)
+        (sub_d / "fig2.png").write_bytes(png_other)
+        replace_calls_d = [0]
+        link_calls_d = [0]
+
+        def _replace_fail_d(src: str, dst: str, **kw: object) -> None:
+            replace_calls_d[0] += 1
+            if replace_calls_d[0] >= 2:
+                raise OSError(errno.EIO, "orig swap fault")
+            real_replace(src, dst, **kw)  # type: ignore[arg-type]
+
+        def _link_fail_on_rollback(src: str, dst: str, **kw: object) -> None:
+            link_calls_d[0] += 1
+            if link_calls_d[0] > 2:
+                raise OSError(errno.EPERM, "rollback link fault")
+            real_link(src, dst, **kw)  # type: ignore[arg-type]
+
+        def _fsync_fail_rollback(fd: int) -> None:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError(errno.EIO, "rollback dir fsync fault")
+            real_fsync(fd)
+
+        os.replace = _replace_fail_d  # type: ignore[assignment]
+        os.link = _link_fail_on_rollback  # type: ignore[assignment]
+        os.fsync = _fsync_fail_rollback  # type: ignore[assignment]
+        try:
+            err_d = rg.expect_error(
+                OSError,
+                _publish_figures_atomically,
+                str(sub_d),
+                (("fig1.png", png_v2), ("fig2.png", png_v2)),
+            )
+        finally:
+            os.replace = real_replace  # type: ignore[assignment]
+            os.link = real_link  # type: ignore[assignment]
+            os.fsync = real_fsync  # type: ignore[assignment]
+
+        _require_condition(err_d.__cause__ is not None, "rollback OSError must chain orig_exc via __cause__")
+        _require_condition("retained backup" in str(err_d), "rollback_errors must report retained backup path")
+        _require_condition("rollback dir fsync failed" in str(err_d), "rollback_errors must include dir fsync error")
+        retained_baks = [n for n in os.listdir(sub_d) if n.startswith(".pub_bak_")]
+        _require_condition(len(retained_baks) == 1, f"expected 1 retained backup, got {retained_baks}")
+        _require_condition((sub_d / retained_baks[0]).read_bytes() == png_v1, "retained backup data corrupted")
+
+        # 6. Separated post-commit cleanup: transient unlink retries succeed; persistent unlink never reverts target
+        sub_e = real_td / "pub_post_cleanup"
+        os.mkdir(sub_e)
+        (sub_e / "fig1.png").write_bytes(png_v1)
+        unlink_attempts = [0]
+
+        def _unlink_transient(path_arg: str, **kw: object) -> None:
+            if isinstance(path_arg, str) and path_arg.startswith(".pub_bak_"):
+                unlink_attempts[0] += 1
+                if unlink_attempts[0] < 2:
+                    raise OSError(errno.EBUSY, "transient unlink busy")
+            real_unlink(path_arg, **kw)  # type: ignore[arg-type]
+
+        os.unlink = _unlink_transient  # type: ignore[assignment]
+        try:
+            _publish_figures_atomically(str(sub_e), (("fig1.png", png_v2),))
+        finally:
+            os.unlink = real_unlink  # type: ignore[assignment]
+        _require_condition(unlink_attempts[0] == 2, "post-commit transient unlink did not retry")
+        _require_condition((sub_e / "fig1.png").read_bytes() == png_v2, "committed target altered on retry")
+        _require_condition(os.listdir(sub_e) == ["fig1.png"], "backup not cleaned on retry")
+
+        # 6b. Persistent post-commit unlink failure: retries 3 times, keeps committed target, reports leftover backup
+        sub_f = real_td / "pub_post_cleanup_fail"
+        os.mkdir(sub_f)
+        (sub_f / "fig1.png").write_bytes(png_v1)
+        persist_attempts = [0]
+
+        def _unlink_persistent(path_arg: str, **kw: object) -> None:
+            if isinstance(path_arg, str) and path_arg.startswith(".pub_bak_"):
+                persist_attempts[0] += 1
+                raise OSError(errno.EACCES, "persistent backup unlink fault")
+            real_unlink(path_arg, **kw)  # type: ignore[arg-type]
+
+        os.unlink = _unlink_persistent  # type: ignore[assignment]
+        try:
+            err_f = rg.expect_error(
+                OSError, _publish_figures_atomically, str(sub_f), (("fig1.png", png_v2),)
+            )
+        finally:
+            os.unlink = real_unlink  # type: ignore[assignment]
+        _require_condition(persist_attempts[0] == 3, f"expected 3 unlink retries, got {persist_attempts[0]}")
+        _require_condition((sub_f / "fig1.png").read_bytes() == png_v2, "post-commit failure must NEVER revert committed target")
+        _require_condition(".pub_bak_" in str(err_f), "post-commit OSError must report leftover backup filename")
+
+
+def run_selftest() -> None:
+    """Run exhaustive self-tests for generate_figures.py (compatible with -B -O, -OO, -S)."""
+    class _SubStr(str):
+        pass
+
+    # Strict _select_figures exact str check BEFORE == "all"
+    rg.expect_error(TypeError, _select_figures, _SubStr("all"))
+    rg.expect_error(TypeError, _select_figures, 123)
+    rg.expect_error(ValueError, _select_figures, "fig3")
+    _require_condition(_select_figures("all") == ("fig1", "fig2"), "_select_figures('all') failed")
+
+    # Strict _build_chunk and _build_test_png type validation
+    rg.expect_error(TypeError, _build_chunk, bytearray(b"IHDR"), b"")
+    rg.expect_error(TypeError, _build_chunk, b"IHDR", bytearray(b""))
+    rg.expect_error(TypeError, _build_test_png, True, 1, 8, 2, b"\x00\x00\x00\x00")
+    rg.expect_error(TypeError, _build_test_png, 1, 1, 8, 2, bytearray(b"\x00\x00\x00\x00"))
+
+    # Strict require_ndarray checks when numpy is available
+    if np is not None:
+        good_a = np.array([1.0, 2.0], dtype=np.float64)
+        require_ndarray(good_a, "good_a", expected_ndim=1, expected_shape=(2,))
+        rg.expect_error(TypeError, require_ndarray, good_a, "bad_shape_dim", expected_shape=(True,))
+        rg.expect_error(TypeError, require_ndarray, np.array([True, False]), "bool_arr")
+        rg.expect_error(TypeError, require_ndarray, np.array([1, 2], dtype="timedelta64[s]"), "td_arr")
+        rg.expect_error(TypeError, require_ndarray, np.ma.masked_array([1.0, 2.0]), "masked_arr")
+        rg.expect_error(ValueError, require_ndarray, np.array([1.0, float("nan")]), "nan_arr")
+
+    _selftest_png_validation()
+    _selftest_atomic_publish_and_containment()
+
+    # Validate canonical PNGs in the repository via full W3C PNG + Pillow (if available)
+    bytes_cache: dict[str, bytes] = {}
+    rg.verify_release_integrity(ROOT, bytes_cache=bytes_cache)
+    for fig_key, fig_name in sorted(rg.CANONICAL_FIGURES.items()):
+        validate_png_full(bytes_cache[f"figures/{fig_name}"], name=f"figures/{fig_name}")
+
+    print("SELFTEST PASSED: figures/generate_figures.py (100%).")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Validate or generate publication synthesis figures (<= 150 KB)."
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Run full release integrity, canonical PNG, and scientific verification without writing.",
+    )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="Run self-tests for W3C PNG validation, containment, and atomic publishing.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Output directory for generated PNGs (must be outside repo unless canonical figures/).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default=None,
+        help="Single output PNG path (mutually exclusive with --output-dir).",
+    )
+    parser.add_argument(
+        "--figure",
+        type=str,
+        default=None,
+        help="Figure selector: 'all', 'fig1', or 'fig2'.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        if args.check_only or args.output_dir is not None or args.output is not None or args.figure is not None:
+            raise ValueError("--selftest cannot be combined with other action/output flags")
+        run_selftest()
+        return 0
+
+    if args.check_only:
+        if args.output_dir is not None or args.output is not None:
+            raise ValueError("--check-only cannot be combined with --output-dir or -o/--output")
+        if args.figure is not None:
+            _select_figures(args.figure)
+        result = va.verify_all(ROOT)
+        bytes_cache = result["integrity"]["bytes_cache"]  # type: ignore[index]
+        for _fk, fig_name in sorted(rg.CANONICAL_FIGURES.items()):
+            rel_png = f"figures/{fig_name}"
+            info = validate_png_full(bytes_cache[rel_png], name=rel_png)
+            print(
+                f"  [PASS] Canonical PNG validated: {rel_png} "
+                f"({info['width']}x{info['height']}, {info['size_bytes']} bytes, W3C PNG 3rd ed."
+                f"{' + Pillow' if Image is not None else ''})"
+            )
+        return 0
+
+    # Plan & validate output targets (including APFS inode containment & hardlink checks)
+    plan = _plan_output_targets(
+        ROOT,
+        figure_arg=args.figure,
+        output_dir_arg=args.output_dir,
+        output_path_arg=args.output,
+    )
+
+    # Require canonical PNG pins & full release verification BEFORE rendering/publishing
+    result = va.verify_all(ROOT)
+    bytes_cache = result["integrity"]["bytes_cache"]  # type: ignore[index]
+    for _fk, fig_name in sorted(rg.CANONICAL_FIGURES.items()):
+        rel_png = f"figures/{fig_name}"
+        validate_png_full(bytes_cache[rel_png], name=rel_png)
+
+    # Render and validate all requested figures in memory
+    planned_writes: list[tuple[str, bytes]] = []
+    targets: tuple[tuple[str, str], ...] = plan["targets"]  # type: ignore[assignment]
+    is_in_repo: bool = plan["is_in_repo"]  # type: ignore[assignment]
+    for fig_key, leaf_name in targets:
+        png_bytes = _render_figure_by_key(fig_key, bytes_cache)
+        validate_png_full(png_bytes, name=f"rendered:{leaf_name}")
+        if is_in_repo:
+            rel_png = f"figures/{leaf_name}"
+            pinned_sha = rg.PINNED_RELEASE_SHA256[rel_png]
+            rendered_sha = hashlib.sha256(png_bytes).hexdigest()
+            if rendered_sha != pinned_sha:
+                raise ValueError(
+                    f"Canonical PNG protection: rendered {rel_png} (sha256={rendered_sha}) "
+                    f"does not byte-match pinned canonical release digest ({pinned_sha}). "
+                    f"Refusing to overwrite canonical figure; pass --output-dir DIR or -o PATH "
+                    f"outside the repository to save newly rendered figures, or --check-only to verify."
+                )
+        planned_writes.append((leaf_name, png_bytes))
+
+    target_dir: Path = plan["target_dir"]  # type: ignore[assignment]
+    if plan["create_dir"]:
+        os.mkdir(str(target_dir), 0o755)
+
+    written_paths = _publish_figures_atomically(str(target_dir), tuple(planned_writes))
+    for wp in written_paths:
+        raw_out = rg.read_regular_file_bytes(wp)
+        info = validate_png_full(raw_out, name=str(wp))
+        print(
+            f"Published {wp}: {info['size_bytes']:,} bytes "
+            f"({info['width']}x{info['height']}, sha256={hashlib.sha256(raw_out).hexdigest()})"
+        )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        raise SystemExit(main())
+    except (ValueError, TypeError, OSError, RuntimeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
